@@ -11,7 +11,7 @@
       "path": "/root/poa-stage-input.json",
       "owner": "root:root",
       "permissions": "0600",
-      "content": "{\n  \"install_mode\": \"NEW_SERVER_STAGE_ONLY\",\n  \"repo_ref\": \"d7af452a1621b7789476f428f96377c06c5d37ae\",\n  \"release_manifest_sha256\": \"0c464b1387d7ced078d4d957a1a9bdc947b8bb1d425518aba631fcc623d279fa\"\n}"
+      "content": "{\n  \"install_mode\": \"NEW_SERVER_STAGE_ONLY\",\n  \"repo_ref\": \"da1cd9fdd4ed10a40e03978efb04c3af61c593e8\",\n  \"release_manifest_sha256\": \"4e427b8295258d9370fc72f9bd3f378824e63df0a4bad2d55c83ee9e8861c491\"\n}"
     },
     {
       "path": "/usr/local/lib/poa/install_once.py",
