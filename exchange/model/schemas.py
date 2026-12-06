@@ -86,6 +86,7 @@ crypto_futures_code = ("PERP", ".P")
 
 
 class Settings(BaseSettings):
+    MANAGED_SPOT_ENABLED: bool = False
     SAFE_RETRY_ENABLED: bool = False
     ORDER_RECONCILIATION_ENABLED: bool = False
     DUPLICATE_SIGNAL_PROTECTION: bool = False
@@ -256,6 +257,7 @@ class OrderRequest(BaseModel):
     signal_id: str | None = None
     signal_time: float | None = None
     strategy_id: str | None = None
+    position_lifecycle_id: str | None = None
     exchange: EXCHANGE_LITERAL
     base: str
     quote: QUOTE_LITERAL

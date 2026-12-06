@@ -39,6 +39,7 @@ class ManagedSpot:
             c.execute('CREATE TABLE IF NOT EXISTS managed_spot_positions (id TEXT PRIMARY KEY, scope TEXT NOT NULL, asset TEXT NOT NULL, state TEXT NOT NULL, tv_remaining TEXT NOT NULL, remaining TEXT NOT NULL)')
             c.execute('CREATE TABLE IF NOT EXISTS managed_spot_events (id TEXT PRIMARY KEY, position TEXT NOT NULL, asset TEXT NOT NULL, reason TEXT NOT NULL, requested TEXT NOT NULL, state TEXT NOT NULL, target TEXT, evidence TEXT)')
             c.execute('CREATE INDEX IF NOT EXISTS managed_spot_queue ON managed_spot_events(asset,state)')
+            c.execute('CREATE TABLE IF NOT EXISTS managed_spot_routes (position TEXT PRIMARY KEY, exchange TEXT NOT NULL, account TEXT NOT NULL, base TEXT NOT NULL, quote TEXT NOT NULL, strategy TEXT NOT NULL)')
 
     def enqueue(self, *, exchange, account, base, quote, strategy_id, lifecycle, signal_id, order_name, side, amount):
         """Authenticated spot requests only; account must be server-derived, not caller supplied."""
@@ -75,6 +76,7 @@ class ManagedSpot:
                     raise ManagedError('SIGNAL_CONFLICT')
                 return event, old[3]
             p = c.execute('SELECT state FROM managed_spot_positions WHERE id=?',(pos,)).fetchone()
+            c.execute('INSERT OR IGNORE INTO managed_spot_routes VALUES (?,?,?,?,?,?)',(pos,exchange.upper(),account,base.upper(),quote.upper(),strategy_id))
             if reason in ENTRY:
                 if p or c.execute("SELECT 1 FROM managed_spot_positions WHERE scope=? AND state NOT IN ('CLOSED','REJECTED')",(scope,)).fetchone():
                     raise ManagedError('ACTIVE_OR_OLD_LIFECYCLE')
@@ -84,13 +86,19 @@ class ManagedSpot:
                 c.execute('INSERT INTO managed_spot_positions VALUES (?,?,?,?,?,?)',(pos,scope,asset,'REJECTED','0','0'))
                 c.execute('INSERT INTO managed_spot_events VALUES (?,?,?,?,?,?,?,?)',(event,pos,asset,reason,str(q),'REJECTED',None,None))
                 return event,'REJECTED'
+            elif reason in FINAL and p[0] == 'PENDING' and c.execute("SELECT 1 FROM managed_spot_events WHERE position=? AND reason IN ('HL_ENTRY','LL_ENTRY') AND state='QUEUED'",(pos,)).fetchone():
+                # TradingView already exited; do not submit a never-sent stale buy.
+                c.execute("UPDATE managed_spot_events SET state='REJECTED' WHERE position=? AND state='QUEUED'",(pos,))
+                c.execute("UPDATE managed_spot_positions SET state='REJECTED',tv_remaining='0' WHERE id=?",(pos,))
+                c.execute('INSERT INTO managed_spot_events VALUES (?,?,?,?,?,?,?,?)',(event,pos,asset,reason,str(q),'REJECTED',None,None))
+                return event,'REJECTED'
             elif p[0] in ('CLOSED','REJECTED'):
                 c.execute('INSERT INTO managed_spot_events VALUES (?,?,?,?,?,?,?,?)',(event,pos,asset,reason,str(q),'REJECTED',None,None))
                 return event,'REJECTED'
             c.execute('INSERT INTO managed_spot_events VALUES (?,?,?,?,?,?,?,?)',(event,pos,asset,reason,str(q),'QUEUED',None,None))
         return event,'QUEUED'
 
-    def claim(self, asset, precision, available):
+    def claim(self, asset, precision, available, expected_event=None):
         """Return (event, side, target) once. precision must round down in base units.
         Never call exchange if claim returns None; SUBMITTING survives a crash.
         """
@@ -102,6 +110,8 @@ class ManagedSpot:
                 if not row:
                     return None
                 event,pos,reason,requested = row
+                if expected_event is not None and event != expected_event:
+                    return None
                 state,tv,remaining = c.execute('SELECT state,tv_remaining,remaining FROM managed_spot_positions WHERE id=?',(pos,)).fetchone()
                 if state in ('CLOSED','REJECTED'):
                     c.execute("UPDATE managed_spot_events SET state='REJECTED' WHERE id=?",(event,))
@@ -112,7 +122,7 @@ class ManagedSpot:
                 if reason in ENTRY:
                     target = q
                 else:
-                    if state != 'OPEN' or not tv or not remaining or q > tv:
+                    if state != 'OPEN' or not tv or not remaining or q > tv or (reason in PARTIAL and q == tv):
                         return None
                     target = remaining * q / tv if reason in PARTIAL else remaining
                     # Do not consume other managed allocations when exchange inventory is short.
@@ -120,8 +130,14 @@ class ManagedSpot:
                     if quantity(available) < owned:
                         return None
                 rounded = quantity(precision(target))
-                if not rounded or rounded > target:
+                if rounded > target:
                     return None
+                if not rounded:
+                    # Known dust/minimum failure: do not strand a later protective exit.
+                    self._reject(c,event,pos,reason,q,tv,remaining)
+                    if expected_event is not None:
+                        return None
+                    continue
                 c.execute("UPDATE managed_spot_events SET state='SUBMITTING',target=? WHERE id=?",(str(rounded),event))
                 return event, 'buy' if reason in ENTRY else 'sell', rounded
 
@@ -164,8 +180,25 @@ class ManagedSpot:
                 remaining -= f+fee
                 tv = tv-quantity(requested) if reason in PARTIAL else Decimal(0)
                 # Incomplete terminal sells need explicit reconciliation, never blind retries.
-                pstate = 'CLOSED' if not remaining else 'REVIEW' if reason in FINAL or f < quantity(target) or not tv else 'OPEN'
+                pstate = 'CLOSED' if not remaining else 'REVIEW' if reason in FINAL or not tv else 'OPEN'
             c.execute('UPDATE managed_spot_positions SET state=?,tv_remaining=?,remaining=? WHERE id=?',(pstate,str(tv),str(remaining),pos))
-            state = 'REVIEW' if pstate == 'REVIEW' else 'SETTLED'
+            state = 'REVIEW' if pstate == 'REVIEW' or (reason in PARTIAL and f < quantity(target)) else 'SETTLED'
             c.execute('UPDATE managed_spot_events SET state=?,evidence=? WHERE id=?',(state,proof,event))
             return state
+
+    def _reject(self,c,event,pos,reason,q,tv,remaining):
+        state = 'REJECTED' if reason in ENTRY else 'REVIEW' if reason in FINAL else 'OPEN'
+        if reason in PARTIAL:
+            tv -= q
+        c.execute('UPDATE managed_spot_positions SET state=?,tv_remaining=? WHERE id=?',(state,str(tv),pos))
+        c.execute("UPDATE managed_spot_events SET state='REJECTED' WHERE id=?",(event,))
+
+    def reject_terminal(self,event):
+        """Caller has durable Safe Retry evidence of definite zero-fill rejection."""
+        with self.store.connect() as c:
+            row=c.execute('SELECT position,reason,requested,state FROM managed_spot_events WHERE id=?',(event,)).fetchone()
+            if not row or row[3] not in ('SUBMITTING','UNKNOWN'):
+                raise ManagedError('INVALID_REJECTION')
+            pos,reason,q,_=row
+            tv,remaining=c.execute('SELECT tv_remaining,remaining FROM managed_spot_positions WHERE id=?',(pos,)).fetchone()
+            self._reject(c,event,pos,reason,quantity(q),quantity(tv),quantity(remaining))

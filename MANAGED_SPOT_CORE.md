@@ -1,13 +1,11 @@
-# Managed spot core (development only)
+# Managed spot integration candidate (not a release)
 
-Base: c5566c4cc2a4ce716f1f0d66260bd60e4f95546f. PR #36 HEAD 75e7207e8a8a3c2d46841f3ac30a9bb27ad65148 is not modified.
+Parent: 77e147ac8df7fc6191459ab907d5c1ba2a78812b. PR #36 is unchanged.
 
-This module is an offline accounting candidate, NOT an enabled order route. It accepts the existing Dual Long Spot Minimal metadata and uses the transaction interface of Safe Retry Store. Only additive tables are created when instantiated. No API calls, secrets, deployment, existing source pins or legacy routes are changed.
-
-Run: python -m pytest -q tests/test_managed_spot.py
-
-Integration still required:
-- Authenticated HTTP schema and routing, exchange/account/base shared execution ownership with Legacy orders and across processes/hosts; never assume exchange balances identify strategy ownership.
-- Durable worker with original symbol/account lookup, Safe Retry order/client ID and terminal fill evidence binding; verify fees by currency, precision, minimum notional, and quote availability. Unknown status blocks automatic resend.
-- Persist and resume queued orders after reconciliation, report blocked/review/dust/failed states to existing Discord path. Prevent old buys after stale exit and define explicit recovery for partial terminal sells.
-- Preserve existing deployment manifest and source contracts; intentionally revise them only with the integrated changes and run full offline regression. Do not merge or deploy this core as a finished implementation.
+- Existing authenticated /order and / routes admit DualLong AUTO1 managed spot requests to a persistent queue. Disabled by default; managed requests receive 503 when disabled. Ordinary Legacy requests use the original execution body. With managed mode enabled, overlapping managed base assets are blocked for Legacy orders.
+- Enable only in an isolated mock environment with MANAGED_SPOT_ENABLED and existing Safe Retry, reconciliation, duplicate protection, persistence flags. The worker uses the existing Safe Retry Manager, Adapter and Store; no production enablement performed. Supported submission candidates: Binance, Bybit, OKX, Upbit (existing Upbit safe-mode flag required). Bitget managed mode rejects; no unsafe Legacy fallback.
+- Safe Retry row + terminal order + complete matching trades and explicit fee currency/cost are required before allocating inventory. Unknown or incomplete evidence blocks resubmission. An unsent entry canceled by a final exit does not buy. A known below-minimum partial does not strand a subsequent final exit.
+- One process/API key per exchange account, no external or cross-host competing execution. Do not rotate the account key, disable managed mode, or restore an older database while managed positions remain. Account ownership cannot be inferred across separate keys or external manual trades.
+- Added tables only; never rewrite or migrate production SQLite, auth data or API keys. Core and worker tests use temporary DB and mock Safe Retry Manager/CCXT client, not the actual full application environment.
+- Known blockers: complete Safe Retry/HTTP/Legacy integration regression with actual repository and dependency stack, venue-native terminal fee evidence/market-buy units, uncertain claim before Safe Retry row (manual review), base-asset sell fees, worker throughput and shutdown, and release pins/manifests for the new authorized sources. Existing protected-release checks and installers were not weakened or rewritten. No deployment or merge.
+- Tests: python -m pytest -q tests/test_managed_spot.py tests/test_managed_spot_worker.py

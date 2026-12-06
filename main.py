@@ -67,12 +67,22 @@ def get_error(e):
 
 @app.on_event("startup")
 async def startup():
+    if getattr(settings, "MANAGED_SPOT_ENABLED", False) and not settings.SAFE_RETRY_ENABLED:
+        raise RuntimeError("Managed spot requires Safe Retry")
     if settings.SAFE_RETRY_ENABLED:
         import asyncio
         from exchange.safe_retry import get_manager, reconciliation_loop
         get_manager(settings)
         # Non-blocking startup: background reconciliation handles initial recovery and periodic ticks without blocking event loop
         app.state.safe_reconciliation = asyncio.create_task(reconciliation_loop(settings))
+        if getattr(settings, "MANAGED_SPOT_ENABLED", False):
+            from exchange.managed_spot_worker import Worker, account_id
+            from exchange.safe_retry import Adapter
+            worker = Worker(get_manager(settings), get_bot, OrderRequest, Adapter,
+                            lambda venue: account_id(getattr(settings, venue + "_KEY", None)),
+                            log_message, upbit=getattr(settings, "UPBIT_SAFE_RETRY_ENABLED", False))
+            app.state.managed_worker = worker
+            app.state.managed_task = asyncio.create_task(worker.run())
     # Order startup and notification readiness are independent. Never report
     # the bot greeting as proof of a running notification Worker.
     from exchange.verified_pnl.operational_alerts import start as start_operational_alerts
@@ -114,6 +124,14 @@ async def startup():
 @app.on_event("shutdown")
 async def shutdown():
     import asyncio
+    worker = getattr(app.state, "managed_worker", None)
+    if worker is not None:
+        worker.stop.set()
+        # Do not cancel a thread while its exchange submission is in flight.
+        task = getattr(app.state, "managed_task", None)
+        if task is not None:
+            await task
+        app.state.managed_worker = None
     operational_stop = getattr(app.state, 'operational_alert_stop', None)
     if operational_stop is not None:operational_stop.set()
     notification_stop = getattr(app.state, "verified_notifications_stop", None)
@@ -339,6 +357,29 @@ async def _order_http(request: Request, background_tasks: BackgroundTasks):
 
 
 async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
+    import asyncio
+    from exchange.managed_spot_worker import GATE, managed, route_request
+    worker = getattr(app.state, "managed_worker", None) if getattr(settings, "MANAGED_SPOT_ENABLED", False) else None
+    if getattr(settings, "MANAGED_SPOT_ENABLED", False) and worker is None and order_info.is_crypto:
+        return ORJSONResponse({"result": "error", "code": "MANAGED_SPOT_NOT_READY"}, status_code=503)
+    if managed(order_info):
+        code, body = await asyncio.to_thread(route_request, order_info, worker)
+        return ORJSONResponse(body, status_code=code)
+    if worker is None:
+        return _legacy_order(order_info, background_tasks)
+
+    def guarded_legacy():
+        with GATE:
+            decision = route_request(order_info, worker)
+            if decision is not None:
+                code, body = decision
+                return ORJSONResponse(body, status_code=code)
+            return _legacy_order(order_info, background_tasks)
+
+    return await asyncio.to_thread(guarded_legacy)
+
+
+def _legacy_order(order_info: MarketOrder, background_tasks: BackgroundTasks):
     order_result = None
     try:
         exchange_name = order_info.exchange
