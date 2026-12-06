@@ -122,7 +122,7 @@ class ManagedSpot:
                 if reason in ENTRY:
                     target = q
                 else:
-                    if state != 'OPEN' or not tv or not remaining:
+                    if state != 'OPEN' or not remaining or (reason in PARTIAL and not tv):
                         return None
                     if reason in PARTIAL and q >= tv:
                         # Invalid partial quantity must not strand a later protective exit.
@@ -131,8 +131,6 @@ class ManagedSpot:
                         if expected_event is not None:
                             return None
                         continue
-                    if q > tv:
-                        return None
                     target = remaining * q / tv if reason in PARTIAL else remaining
                     # Do not consume other managed allocations when exchange inventory is short.
                     owned = sum((quantity(r[0]) for r in c.execute("SELECT remaining FROM managed_spot_positions WHERE asset=?",(asset,))),Decimal(0))

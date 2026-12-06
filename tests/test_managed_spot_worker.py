@@ -3,6 +3,8 @@ from decimal import Decimal, ROUND_DOWN
 from types import SimpleNamespace as NS
 import hashlib, json, threading
 import pytest
+from harness import setup
+setup()
 from test_managed_spot import TestStore
 from exchange.managed_spot import ManagedError
 from exchange.managed_spot_worker import Worker, account_id, managed, fill_evidence

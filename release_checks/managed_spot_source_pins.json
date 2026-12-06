@@ -1,0 +1,6 @@
+{
+  "main.py": "ad3948e614526fb400251ecb5b45135baef3e088d160f5f37291bca8a3e547ed",
+  "exchange/model/schemas.py": "90f8feb096f62c348392a8202a6dabacc9cdd3e64fd0594efc2e0f7a7c02d027",
+  "exchange/managed_spot.py": "286065f8fb6e9fdc6e96a7725819c28f4ac54e2fdd9ffe99c9922fdaddb82072",
+  "exchange/managed_spot_worker.py": "6b587b544220eacd57d1a7c106fef35360cd02c283bf9e233caeb884f00e65cd"
+}

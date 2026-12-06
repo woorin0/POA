@@ -357,6 +357,65 @@ async def _order_http(request: Request, background_tasks: BackgroundTasks):
 
 
 async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
+    def _legacy_order():
+        order_result = None
+        try:
+            exchange_name = order_info.exchange
+            if settings.SAFE_RETRY_ENABLED:
+                from exchange.safe_retry import get_manager, CLIENT_KEYS, SafetyError
+                get_manager(settings)
+                if exchange_name == "UPBIT":
+                    if not getattr(settings, "UPBIT_SAFE_RETRY_ENABLED", False):
+                        raise SafetyError("UPBIT safe mode is disabled. Set UPBIT_SAFE_RETRY_ENABLED=True to enable.")
+                elif exchange_name not in CLIENT_KEYS:
+                    raise SafetyError("This exchange is not supported by safe mode")
+            bot = get_bot(exchange_name, order_info.kis_number)
+            bot.init_info(order_info)
+
+            if bot.order_info.is_crypto:
+                if bot.order_info.is_entry:
+                    order_result = bot.market_entry(bot.order_info)
+                elif bot.order_info.is_close:
+                    order_result = bot.market_close(bot.order_info)
+                elif bot.order_info.is_buy:
+                    order_result = bot.market_buy(bot.order_info)
+                elif bot.order_info.is_sell:
+                    order_result = bot.market_sell(bot.order_info)
+                schedule_order_log(background_tasks, exchange_name, order_result, order_info)
+            elif bot.order_info.is_stock:
+                order_result = bot.create_order(
+                    bot.order_info.exchange,
+                    bot.order_info.base,
+                    order_info.type.lower(),
+                    order_info.side.lower(),
+                    order_info.amount,
+                )
+                schedule_order_log(background_tasks, exchange_name, order_result, order_info)
+
+        except TypeError as e:
+            from exchange.verified_pnl.operational_alerts import order_failure
+            order_failure(settings,e,order_info)
+            error_msg = get_error(e)
+            if settings.VERIFIED_DISCORD_ALERTS and is_verified_exchange(order_info.exchange):
+                schedule_order_log(background_tasks, order_info.exchange, None, order_info)
+            else:
+                background_tasks.add_task(log_order_error_message, "\n".join(error_msg), order_info)
+
+        except Exception as e:
+            from exchange.verified_pnl.operational_alerts import order_failure
+            order_failure(settings,e,order_info)
+            error_msg = get_error(e)
+            if settings.VERIFIED_DISCORD_ALERTS and is_verified_exchange(order_info.exchange):
+                schedule_order_log(background_tasks, order_info.exchange, None, order_info)
+            else:
+                background_tasks.add_task(log_error, "\n".join(error_msg), order_info)
+
+        else:
+            return {"result": "success"}
+
+        finally:
+            pass
+
     import asyncio
     from exchange.managed_spot_worker import GATE, managed, route_request
     worker = getattr(app.state, "managed_worker", None) if getattr(settings, "MANAGED_SPOT_ENABLED", False) else None
@@ -366,7 +425,7 @@ async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
         code, body = await asyncio.to_thread(route_request, order_info, worker)
         return ORJSONResponse(body, status_code=code)
     if worker is None:
-        return _legacy_order(order_info, background_tasks)
+        return _legacy_order()
 
     def guarded_legacy():
         with GATE:
@@ -374,69 +433,9 @@ async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
             if decision is not None:
                 code, body = decision
                 return ORJSONResponse(body, status_code=code)
-            return _legacy_order(order_info, background_tasks)
+            return _legacy_order()
 
     return await asyncio.to_thread(guarded_legacy)
-
-
-def _legacy_order(order_info: MarketOrder, background_tasks: BackgroundTasks):
-    order_result = None
-    try:
-        exchange_name = order_info.exchange
-        if settings.SAFE_RETRY_ENABLED:
-            from exchange.safe_retry import get_manager, CLIENT_KEYS, SafetyError
-            get_manager(settings)
-            if exchange_name == "UPBIT":
-                if not getattr(settings, "UPBIT_SAFE_RETRY_ENABLED", False):
-                    raise SafetyError("UPBIT safe mode is disabled. Set UPBIT_SAFE_RETRY_ENABLED=True to enable.")
-            elif exchange_name not in CLIENT_KEYS:
-                raise SafetyError("This exchange is not supported by safe mode")
-        bot = get_bot(exchange_name, order_info.kis_number)
-        bot.init_info(order_info)
-
-        if bot.order_info.is_crypto:
-            if bot.order_info.is_entry:
-                order_result = bot.market_entry(bot.order_info)
-            elif bot.order_info.is_close:
-                order_result = bot.market_close(bot.order_info)
-            elif bot.order_info.is_buy:
-                order_result = bot.market_buy(bot.order_info)
-            elif bot.order_info.is_sell:
-                order_result = bot.market_sell(bot.order_info)
-            schedule_order_log(background_tasks, exchange_name, order_result, order_info)
-        elif bot.order_info.is_stock:
-            order_result = bot.create_order(
-                bot.order_info.exchange,
-                bot.order_info.base,
-                order_info.type.lower(),
-                order_info.side.lower(),
-                order_info.amount,
-            )
-            schedule_order_log(background_tasks, exchange_name, order_result, order_info)
-
-    except TypeError as e:
-        from exchange.verified_pnl.operational_alerts import order_failure
-        order_failure(settings,e,order_info)
-        error_msg = get_error(e)
-        if settings.VERIFIED_DISCORD_ALERTS and is_verified_exchange(order_info.exchange):
-            schedule_order_log(background_tasks, order_info.exchange, None, order_info)
-        else:
-            background_tasks.add_task(log_order_error_message, "\n".join(error_msg), order_info)
-
-    except Exception as e:
-        from exchange.verified_pnl.operational_alerts import order_failure
-        order_failure(settings,e,order_info)
-        error_msg = get_error(e)
-        if settings.VERIFIED_DISCORD_ALERTS and is_verified_exchange(order_info.exchange):
-            schedule_order_log(background_tasks, order_info.exchange, None, order_info)
-        else:
-            background_tasks.add_task(log_error, "\n".join(error_msg), order_info)
-
-    else:
-        return {"result": "success"}
-
-    finally:
-        pass
 
 
 def get_hedge_records(base):

@@ -30,8 +30,8 @@ def verify():
     assert hashlib.sha256(manifest).hexdigest() == digest
     entries = json.loads(manifest)
     original = json.loads(subprocess.check_output(['git', 'show', '77ec5dabd00639e8e6cb4f1bb81f6c7bcca8e140:release_manifest_sha256.json'], cwd=ROOT))
-    from release_checks.fill_source_contract import NEW
-    assert len(entries) == 72 and {e['Path'] for e in entries} == {e['Path'] for e in original} | set(NEW)
+    from release_checks.fill_source_contract import NEW, MANAGED_NEW
+    assert len(entries) == 74 and {e['Path'] for e in entries} == {e['Path'] for e in original} | set(NEW) | set(MANAGED_NEW)
     assert not {'release_manifest_sha256.json', 'deployment/cloud-config-ubuntu2204.yaml'} & {e['Path'] for e in entries}
     for e in entries:
         raw = blob(e['Path'])

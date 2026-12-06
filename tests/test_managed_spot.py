@@ -2,6 +2,8 @@ from contextlib import contextmanager
 from decimal import Decimal, ROUND_DOWN
 import sqlite3
 import pytest
+from harness import setup
+setup()
 from exchange.managed_spot import ManagedSpot, ManagedError, key
 
 
@@ -101,3 +103,22 @@ def test_legacy_tables_preserved(engine):
         c.execute('CREATE TABLE legacy (value TEXT)'); c.execute("INSERT INTO legacy VALUES ('keep')")
     ManagedSpot(engine.store); buy(engine)
     with engine.store.connect() as c: assert c.execute('SELECT value FROM legacy').fetchone()==('keep',)
+
+
+def test_final_exit_not_stranded_when_q_exceeds_tv_or_tv_zero(engine):
+    buy(engine)
+    # Reject two partials via terminal rejection so tv drops to 0.004 while remaining is still 0.01179
+    p1, _ = send(engine, 'HL_TP_PARTIAL', qty='.004', stage='P1')
+    assert claim(engine) == (p1, 'sell', Decimal('.003930'))
+    engine.reject_terminal(p1)
+    p2, _ = send(engine, 'HL_TP_PARTIAL', qty='.004', stage='P2')
+    assert claim(engine) == (p2, 'sell', Decimal('.005895'))
+    engine.reject_terminal(p2)
+    # Invalid partial >= tv (0.004 >= 0.004) is skipped, and protective FINAL exit (.012 > tv=0.004) STILL executes!
+    p3, _ = send(engine, 'HL_TP_PARTIAL', qty='.004', stage='P3')
+    s, _ = send(engine, 'HL_SL', qty='.012', stage='STEP1')
+    assert claim(engine) == (s, 'sell', Decimal('.011790'))
+    assert engine.settle(s, order_id='s-final', filled='.011790', base_fee=0) == 'SETTLED'
+    with engine.store.connect() as c:
+        assert c.execute('SELECT state, remaining FROM managed_spot_positions').fetchone() == ('CLOSED', '0.000000')
+        assert c.execute('SELECT state FROM managed_spot_events WHERE id=?', (p3,)).fetchone() == ('REJECTED',)

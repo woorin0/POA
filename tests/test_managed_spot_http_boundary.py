@@ -11,6 +11,8 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.testclient import TestClient
 from pydantic.v1 import BaseModel, ValidationError, validator, root_validator
 from pydantic.v1.fields import ModelField
+from harness import setup
+setup()
 from exchange import safe_retry
 from exchange.managed_spot_worker import Worker, account_id
 from test_managed_spot_worker import Client, request
@@ -53,7 +55,7 @@ def boundary(tmp_path,monkeypatch,dto):
     ns=dict(app=app,Request=Request,BackgroundTasks=BackgroundTasks,MarketOrder=dto['MarketOrder'],
             ORJSONResponse=ORJSONResponse,RequestValidationError=RequestValidationError,ModelField=ModelField,
             ValidationError=ValidationError,json=json,settings=settings,get_bot=lambda *_:Legacy(),schedule_order_log=lambda *_:None)
-    load_nodes(ROOT/'main.py',{'_v1_request','_order_http','order','_legacy_order'},ns)
+    load_nodes(ROOT/'main.py',{'_v1_request','_order_http','order'},ns)
     monkeypatch.setattr(safe_retry,'get_manager',lambda *_:m,raising=False)
     with TestClient(app,raise_server_exceptions=False) as client:
         yield client,settings,app,worker,c,calls

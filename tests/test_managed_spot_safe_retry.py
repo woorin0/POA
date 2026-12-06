@@ -3,6 +3,8 @@ from decimal import Decimal
 from types import SimpleNamespace as NS
 import json
 import pytest
+from harness import setup
+setup()
 from exchange.safe_retry import Store, Manager, Adapter
 from exchange.managed_spot_worker import Worker, account_id
 from test_managed_spot_worker import Client, request, info

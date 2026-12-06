@@ -99,7 +99,57 @@ def structure(path,raw):
                 n.body=copy.deepcopy(prior.body)
     assert dump(new)==dump(old),'Unapproved notification structural delta: '+path
 
+MANAGED_BASE='c5566c4cc2a4ce716f1f0d66260bd60e4f95546f'
+MANAGED_PATHS=('main.py','exchange/model/schemas.py')
+MANAGED_NEW=('exchange/managed_spot.py','exchange/managed_spot_worker.py')
+MANAGED_PINFILE=Path(__file__).with_name('managed_spot_source_pins.json')
+
+def managed_blob(path):return subprocess.check_output(['git','show',MANAGED_BASE+':'+path],cwd=ROOT)
+
+def managed_structure(path,raw):
+    old=ast.parse(managed_blob(path));new=ast.parse(raw)
+    if path=='exchange/model/schemas.py':
+        cls=next(n for n in new.body if getattr(n,'name',None)=='Settings')
+        flag=next(n for n in cls.body if isinstance(n,ast.AnnAssign) and getattr(n.target,'id',None)=='MANAGED_SPOT_ENABLED')
+        assert dump(flag.annotation)==dump(ast.Name(id='bool',ctx=ast.Load())) and isinstance(flag.value,ast.Constant) and flag.value.value is False
+        cls.body.remove(flag)
+        req=next(n for n in new.body if getattr(n,'name',None)=='OrderRequest')
+        field=next(n for n in req.body if isinstance(n,ast.AnnAssign) and getattr(n.target,'id',None)=='position_lifecycle_id')
+        assert isinstance(field.value,ast.Constant) and field.value.value is None
+        req.body.remove(field)
+    elif path=='main.py':
+        st=next(n for n in new.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='startup')
+        assert isinstance(st.body[0],ast.If) and 'MANAGED_SPOT_ENABLED' in ast.unparse(st.body[0].test)
+        assert isinstance(st.body[0].body[0],ast.Raise)
+        st.body.pop(0)
+        assert isinstance(st.body[0],ast.If) and ast.unparse(st.body[0].test)=='settings.SAFE_RETRY_ENABLED'
+        assert isinstance(st.body[0].body[-1],ast.If) and 'MANAGED_SPOT_ENABLED' in ast.unparse(st.body[0].body[-1].test)
+        st.body[0].body.pop()
+        sh=next(n for n in new.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='shutdown')
+        assert isinstance(sh.body[1],ast.Assign) and len(sh.body[1].targets)==1 and getattr(sh.body[1].targets[0],'id',None)=='worker'
+        assert isinstance(sh.body[2],ast.If) and ast.unparse(sh.body[2].test)=='worker is not None'
+        del sh.body[1:3]
+        od=next(n for n in new.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='order')
+        legacy_fn=od.body[0]
+        assert isinstance(legacy_fn,ast.FunctionDef) and legacy_fn.name=='_legacy_order' and not legacy_fn.args.args
+        rest='\n'.join(ast.unparse(stmt) for stmt in od.body[1:])
+        assert 'from exchange.managed_spot_worker import GATE, managed, route_request' in rest
+        assert 'MANAGED_SPOT_NOT_READY' in rest and 'guarded_legacy' in rest
+        assert len(od.body)==9
+        od.body=copy.deepcopy(legacy_fn.body)
+    else:
+        raise AssertionError('Unexpected managed path: '+path)
+    assert dump(new)==dump(old),'Unapproved managed spot structural delta: '+path
+
+def restore_managed_spot_source(path,raw):
+    if path not in MANAGED_PATHS:return raw
+    pins=json.loads(MANAGED_PINFILE.read_text(encoding='utf-8'))
+    assert hashlib.sha256(raw).hexdigest()==pins[path],'Unapproved managed spot source: '+path
+    managed_structure(path,raw)
+    return managed_blob(path)
+
 def restore_notification_source(path,raw):
+    raw=restore_managed_spot_source(path,raw)
     if path not in PATHS:return raw
     pins=json.loads(PINFILE.read_text(encoding='utf-8'))
     assert hashlib.sha256(raw).hexdigest()==pins[path],'Unapproved confirmation source: '+path
@@ -107,23 +157,33 @@ def restore_notification_source(path,raw):
     return blob(path)
 
 def verify():
+    mpins=json.loads(MANAGED_PINFILE.read_text(encoding='utf-8'))
+    assert set(mpins)==set(MANAGED_PATHS+MANAGED_NEW)
+    for path in MANAGED_PATHS+MANAGED_NEW:
+        raw=(ROOT/path).read_bytes()
+        assert hashlib.sha256(raw).hexdigest()==mpins[path],path
+        if path in MANAGED_PATHS:managed_structure(path,raw)
     pins=json.loads(PINFILE.read_text(encoding='utf-8'))
     assert set(pins)==set(PATHS+NEW)
     for path in PATHS+NEW:
-        raw=(ROOT/path).read_bytes()
+        raw=restore_managed_spot_source(path,(ROOT/path).read_bytes())
         assert hashlib.sha256(raw).hexdigest()==pins[path],path
         if path in PATHS:structure(path,raw)
     # These original sources, including all HTTP/order bodies and retry engine,
-    # never receive a notification exception.
+    # never receive an unpinned exception.
     for path in ('main.py','exchange/safe_retry.py','exchange/binance.py','exchange/bybit.py','exchange/okx.py','exchange/upbit.py',
                  'exchange/verified_pnl/outbox.py','exchange/verified_pnl/evidence.py','exchange/verified_pnl/verifier.py','exchange/verified_pnl/bootstrap.py',
                  'exchange/verified_pnl/history.py','exchange/verified_pnl/migrations.py','exchange/verified_pnl/ledger.py','exchange/verified_pnl/pnl_calculator.py','exchange/verified_pnl/reconciliation.py'):
-        assert (ROOT/path).read_bytes()==blob(path),path
-    print('CONFIRMATION_SOURCE_PINS=PASS; ORDER_FINANCE_ACK_CAS=UNCHANGED')
+        raw=restore_managed_spot_source(path,(ROOT/path).read_bytes())
+        assert raw==blob(path),path
+    print('CONFIRMATION_SOURCE_PINS=PASS; MANAGED_SPOT_PINS=PASS; ORDER_FINANCE_ACK_CAS=UNCHANGED')
 
 if __name__=='__main__':
     import sys
-    if sys.argv[1:]==['--freeze']:
+    if sys.argv[1:]==['--freeze-managed']:
+        for path in MANAGED_PATHS:managed_structure(path,(ROOT/path).read_bytes())
+        MANAGED_PINFILE.write_bytes((json.dumps({p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in MANAGED_PATHS+MANAGED_NEW},indent=2)+'\n').encode('utf-8'))
+    elif sys.argv[1:]==['--freeze']:
         for path in PATHS:structure(path,(ROOT/path).read_bytes())
         PINFILE.write_bytes((json.dumps({p:hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in PATHS+NEW},indent=2)+'\n').encode('utf-8'))
     verify()

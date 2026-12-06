@@ -8,10 +8,57 @@ Parent: 77e147ac8df7fc6191459ab907d5c1ba2a78812b. PR #36 is unchanged.
 - One process/API key per exchange account, no external or cross-host competing execution. Do not rotate the account key, disable managed mode, or restore an older database while managed positions remain. Account ownership cannot be inferred across separate keys or external manual trades.
 - Added tables only; never rewrite or migrate production SQLite, auth data or API keys. Core and worker tests use temporary DB and mock Safe Retry Manager/CCXT client, not the actual full application environment.
 - Known blockers: complete Safe Retry/HTTP/Legacy integration regression with actual repository and dependency stack, venue-native terminal fee evidence/market-buy units, uncertain claim before Safe Retry row (manual review), base-asset sell fees, worker throughput and shutdown, and release pins/manifests for the new authorized sources. Existing protected-release checks and installers were not weakened or rewritten. No deployment or merge.
-- Tests: python -m pytest -q tests/test_managed_spot.py tests/test_managed_spot_worker.py
+- Tests: `python -m pytest -q tests/test_managed_spot.py tests/test_managed_spot_worker.py`
 
 Additional offline evidence: 28 tests passed (8 core, 14 worker with mocked Manager, 6 using the actual Store/Manager/Adapter from byte-identical lines 1–463 of the existing safe_retry.py; CCXT venue doubles). The extracted source blob is ed635858dfbc7b7fbb6d5114c4bb950952c6181a; production Safe Retry source is unchanged. This does not exercise the complete FastAPI application, periodic reconciliation loop, or release suite.
 
-Full local focused test command: python -m pytest -q tests/test_managed_spot.py tests/test_managed_spot_worker.py tests/test_managed_spot_safe_retry.py
+Full local focused test command: `python -m pytest -q tests/test_managed_spot.py tests/test_managed_spot_worker.py tests/test_managed_spot_safe_retry.py`
 
 Focused regression at d0f488ba62d9a34e5db9cfc8c4a876d2d6158ca1: baseline 28 passed; four additional cases failed before the minimal fixes and passed afterward (invalid partial blocking final exit, market-local order IDs, unnecessary Legacy account lookup, malformed lifecycle falling through to Legacy). Five FastAPI TestClient cases exercise the exact extracted HTTP handlers and order DTOs with synthetic settings, actual Safe Retry core and venue doubles. Total 37 passed locally, network and production SQLite access denied. Local FastAPI 0.128.2, Pydantic 2.13.5, HTTPX 0.28.1; not the pinned deployment stack. Main HTTP handlers and DTO excerpts matched Git blobs 9eb05237e0a24cff92ada9a9427ac4a47f4e43e6 and 1b5419905f1b11c205e369e0ee7cb18e59c76704. Safe Retry core lines 1–463 unchanged. Updated HTTP probe loader to include _legacy_order without changing its frozen expected outputs. Full legacy suite, existing 65/36 HTTP oracle, complete startup/reconciliation loop and release verification remain UNVERIFIED (repository clone DNS failure and missing dependencies); no release pin changes, no deployment, no orders. Do not enable managed mode in production based on these focused tests.
+
+## Opt-In Configuration (Disabled by Default)
+
+`MANAGED_SPOT_ENABLED` defaults to `False` across `Settings` and Ubuntu installer templates so Legacy `/` and `/order` routes behave identically out of the box.
+
+To enable Dual Long V1.1.4 Spot Minimal managed execution after explicit operator review, set all of the following in `.env` (`0600`):
+
+- `MANAGED_SPOT_ENABLED=True`
+- `SAFE_RETRY_ENABLED=True` (enforced fail-closed during `main.py` startup)
+- `ORDER_RECONCILIATION_ENABLED=True`
+- `DUPLICATE_SIGNAL_PROTECTION=True`
+- `PERSIST_ORDER_STATE=True`
+- `UPBIT_SAFE_RETRY_ENABLED=True` (additionally required for Upbit managed orders)
+- `SAFE_RETRY_DB_PATH=/root/POA/safe_orders.sqlite3` (or your persistent `0600` path)
+
+Supported managed spot exchanges: `BINANCE`, `BYBIT`, `OKX`, `UPBIT`. `BITGET` rejects managed spot orders (`409 UNSUPPORTED_MANAGED_ORDER`) and remains Legacy-compatible.
+
+## Single-Owner & Operational Constraints
+
+- Run **one POA process** with **one dedicated API key per exchange account**. Multi-server active-active execution and external scripts/manual trades sharing the same account/asset are NOT supported and cannot infer ownership.
+- While any managed spot position remains `OPEN`, `PENDING`, or `REVIEW` in `safe_orders.sqlite3`, do NOT rotate the exchange API key, disable `MANAGED_SPOT_ENABLED`, or restore an older database snapshot.
+- Always quiesce/stop `poa.service` cleanly (`systemctl stop poa`) so SQLite WAL journals checkpoint and `managed_spot_*` queues remain transactionally consistent before taking backups.
+
+## Minimal Ubuntu 22.04 / 24.04 Installation & Restore
+
+### Ubuntu 22.04 Fresh Install (`cloud-init` Stage + Local Activation)
+1. Provision a fresh Ubuntu 22.04 amd64 host using `deployment/poa_managed_spot_ubuntu22_USER_DATA.yaml` (`NEW_SERVER_STAGE_ONLY`, zero secrets, verified against `release_manifest_sha256.json`).
+2. Create `/root/poa-config.json` (`chmod 600` from `/root/poa-config.example.json`) locally with your TradingView `PASSWORD`, Discord webhook, and exchange API keys, then run:
+   `sudo poa-setup fresh --config /root/poa-config.json`
+3. Verify local health (`curl http://127.0.0.1:8000/hi` -> `"hi!!"`). `MANAGED_SPOT_ENABLED` remains `false` until you explicitly edit `/root/POA/.env` and restart `sudo systemctl restart poa`.
+4. Expose `/order` and `/` over TLS via Caddy (`sudo poa-setup publish --domain <your-domain>`).
+
+### Preserve-First Reinstall / Migration (`restore` + `activate-restored`)
+1. From a stopped/quiesced server, prepare a `0700`/`0600` backup folder containing `app/.env`, `app/notifications.sqlite3`, optional `app/safe_orders.sqlite3` (no `-wal`/`-shm` files), `db/pocketbase`, and `db/pb_data/data.db`.
+2. On the staged host (refuses if `.env`, `LOCAL_READY`, or `pb_data` already exists):
+   `sudo poa-setup restore --backup /root/poa-backup && sudo poa-setup activate-restored`
+3. Queued managed spot exits and per-strategy balances in `safe_orders.sqlite3`, `.env` keys, `notifications.sqlite3`, and PocketBase `data.db` are preserved byte-for-byte.
+
+### Ubuntu 24.04 (Python 3.12 External Pin Overlay)
+Keep pinned `requirements.txt` unchanged (17 pins). Generate the Python 3.12-only overlay outside the checkout (`pendulum==2.1.2 => pendulum==3.2.0`):
+```bash
+python3 deployment/py312_requirements.py --output /opt/poa-py312-requirements.txt
+python3 -m venv .venv
+.venv/bin/python -m pip install --no-cache-dir pip==26.3 setuptools==84.2.1
+.venv/bin/python -m pip install --no-cache-dir -r /opt/poa-py312-requirements.txt
+.venv/bin/python -m pip check
+```
