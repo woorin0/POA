@@ -45,7 +45,10 @@ ns.update(RequestValidationError=RequestValidationError,ModelField=__import__('p
 def prices(*a):
     calls.append({'price_args':list(a)});return '123.45'
 ns['get_exchange']=lambda name:types.SimpleNamespace(dict=lambda:{name:types.SimpleNamespace(fetch_price=prices)})
-for name in (('whitelist_middleware','validation_exception_handler','order','price','hedge') if baseline else ('whitelist_middleware','validation_exception_handler','_v1_request','order','price','hedge','_order_http','_price_http','_hedge_http')):
+names=('whitelist_middleware','validation_exception_handler','order','price','hedge') if baseline else ('whitelist_middleware','validation_exception_handler','_v1_request','order','price','hedge','_order_http','_price_http','_hedge_http')
+if not baseline and any(isinstance(n,ast.FunctionDef) and n.name=='_legacy_order' for n in main.body):
+    names+=('_legacy_order',)
+for name in names:
     n=next(n for n in main.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name==name);n.decorator_list=[]
     exec(compile(ast.Module(body=[n],type_ignores=[]),'actual_main_boundary','exec'),ns)
 app.middleware('http')(ns['whitelist_middleware']);app.add_exception_handler(RequestValidationError,ns['validation_exception_handler'])

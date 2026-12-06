@@ -166,3 +166,36 @@ def test_protective_intake_during_submission(setup):
         release.set();t.join(5)
     assert not t.is_alive()
     c.create_order=original;w.step();assert len(c.calls)==2
+
+
+def test_invalid_partial_cannot_block_protective_exit(setup):
+    factory,c,_,_=setup; w=factory(); w.enqueue(request()); w.step()
+    partial,_=w.enqueue(request('HL_TP_PARTIAL','.012',stage='INITIAL'))
+    w.enqueue(request('HL_SL','.012',stage='STEP1'))
+    w.step(); w.step()
+    assert len(c.calls)==2 and c.calls[-1][:2]==('sell',Decimal('.011790'))
+    with w.manager.store.connect() as db:
+        assert db.execute('SELECT state FROM managed_spot_events WHERE id=?',(partial,)).fetchone()==('REJECTED',)
+
+
+def test_cross_market_order_id_is_scoped_to_symbol(setup):
+    factory,c,_,_=setup; w=factory(); w.enqueue(request()); w.step()
+    second=request(strategy='DualLong|AUTO1|B'); second.quote='USD'; second.unified_symbol='BTC/USD'
+    # Venue order IDs may be unique only within each market.
+    c.calls.clear()
+    event,_=w.enqueue(second); w.step()
+    assert w.enqueue(second)==(event,'SETTLED')
+
+
+def test_legacy_without_managed_asset_does_not_require_new_account_lookup(setup):
+    factory,_,_,_=setup;w=factory()
+    def missing(_): raise ManagedError('ACCOUNT_NOT_CONFIGURED')
+    w.account_lookup=missing
+    w.legacy_guard(info(exchange='BYBIT',base='BTC',quote='USDT',side='sell'))
+
+
+def test_lifecycle_metadata_never_falls_through_to_legacy(setup):
+    from exchange.managed_spot_worker import route_request
+    factory,c,_,_=setup;w=factory();r=request();r.strategy_id='other';r.position_lifecycle_id='bad-lifecycle'
+    assert route_request(r,w)[0]==409
+    assert not c.calls

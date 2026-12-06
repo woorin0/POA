@@ -17,7 +17,7 @@ TERMINAL = {'FILLED','CANCELED','EXPIRED','FAILED'}
 
 
 def managed(info):
-    return any((getattr(info,k,None) or '').startswith(PREFIX) for k in ('position_lifecycle_id','strategy_id'))
+    return bool(getattr(info,'position_lifecycle_id',None)) or (getattr(info,'strategy_id',None) or '').startswith(PREFIX)
 
 
 def account_id(api_key):
@@ -83,9 +83,11 @@ class Worker:
 
     def legacy_guard(self,info):
         if not getattr(info,'is_crypto',False): return
-        account=self.account_lookup(info.exchange)
         with self.manager.store.connect() as c:
             rows=c.execute("SELECT r.account,r.base FROM managed_spot_routes r JOIN managed_spot_positions p ON p.id=r.position WHERE r.exchange=? AND p.state NOT IN ('CLOSED','REJECTED')",(info.exchange,)).fetchall()
+        if not rows:
+            return
+        account=self.account_lookup(info.exchange)
         if any(a!=account or b in {info.base.upper(),info.quote.upper()} for a,b in rows):
             raise ManagedError('LEGACY_MANAGED_ASSET_CONFLICT')
 

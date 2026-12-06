@@ -122,7 +122,16 @@ class ManagedSpot:
                 if reason in ENTRY:
                     target = q
                 else:
-                    if state != 'OPEN' or not tv or not remaining or q > tv or (reason in PARTIAL and q == tv):
+                    if state != 'OPEN' or not tv or not remaining:
+                        return None
+                    if reason in PARTIAL and q >= tv:
+                        # Invalid partial quantity must not strand a later protective exit.
+                        # Do not subtract an untrusted quantity from the TV ledger.
+                        c.execute("UPDATE managed_spot_events SET state='REJECTED' WHERE id=?",(event,))
+                        if expected_event is not None:
+                            return None
+                        continue
+                    if q > tv:
                         return None
                     target = remaining * q / tv if reason in PARTIAL else remaining
                     # Do not consume other managed allocations when exchange inventory is short.
@@ -164,7 +173,9 @@ class ManagedSpot:
                 return state
             if state not in ('SUBMITTING','UNKNOWN') or f > quantity(target) or (f == 0 and fee):
                 raise ManagedError('INVALID_SETTLEMENT')
-            for other, in c.execute('SELECT evidence FROM managed_spot_events WHERE asset=? AND evidence IS NOT NULL',(asset,)):
+            # Exchange order IDs can be market-local. Preserve account/base isolation
+            # but compare the quote market too (including historical rows without a route).
+            for other, in c.execute('SELECT e.evidence FROM managed_spot_events e LEFT JOIN managed_spot_routes r ON r.position=e.position WHERE e.asset=? AND e.evidence IS NOT NULL AND (r.quote IS NULL OR r.quote=(SELECT quote FROM managed_spot_routes WHERE position=?))',(asset,pos)):
                 if json.loads(other)[0] == order_id:
                     raise ManagedError('ORDER_ALREADY_ALLOCATED')
             pstate,tv,remaining = c.execute('SELECT state,tv_remaining,remaining FROM managed_spot_positions WHERE id=?',(pos,)).fetchone()
