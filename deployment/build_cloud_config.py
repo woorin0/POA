@@ -11,7 +11,7 @@ def build_ubuntu(commit, manifest):
         raise ValueError('exact_release_pin_required')
     config = dict(package_update=False, timezone='UTC',
                   packages=['python3', 'ca-certificates'], write_files=[],
-                  runcmd=[['bash', '-euc', 'umask 077; python3 /usr/local/lib/poa/prepare_ubuntu.py; python3 /usr/local/lib/poa/install_once.py']])
+                  runcmd=[['bash', '-euo', 'pipefail', '-c', 'umask 077; python3 /usr/local/lib/poa/prepare_ubuntu.py; python3 /usr/local/lib/poa/install_once.py']])
     def put(path, content, mode='0600'):
         config['write_files'].append(dict(path=path, owner='root:root', permissions=mode, content=content))
     put('/root/poa-stage-input.json', json.dumps(dict(install_mode='NEW_SERVER_STAGE_ONLY', repo_ref=commit, release_manifest_sha256=manifest), indent=2))

@@ -8,15 +8,18 @@ or sell account-wide balances.
 from __future__ import annotations
 
 import argparse
+from contextlib import closing, contextmanager
 from decimal import Decimal
 import json
+from pathlib import Path
+import sqlite3
 import sys
 import time
 from types import SimpleNamespace
 
 from . import safe_retry
 from .managed_spot import ENTRY, FINAL, ManagedError, ManagedSpot, key as spot_key, quantity
-from .managed_spot_alerts import compute_position_realized_pnl, send_managed_alert
+from .managed_spot_alerts import compute_position_realized_pnl, deliver_managed_alerts, queue_managed_alert, send_managed_alert
 from .managed_spot_venues import (
     ManagedSafeAdapter,
     execute_managed_bitget,
@@ -26,28 +29,42 @@ from .managed_spot_venues import (
 from .managed_spot_worker import TERMINAL, account_id, compute_safe_id
 
 
-def _load_runtime(db_path: str | None = None):
+class ReadOnlyStore(safe_retry.Store):
+    def __init__(self, path):
+        self.path = str(Path(path).resolve())
+
+    @contextmanager
+    def connect(self):
+        with closing(sqlite3.connect(Path(self.path).as_uri() + '?mode=ro', uri=True, timeout=5)) as connection:
+            yield connection
+
+
+def _load_runtime(db_path: str | None = None, *, execute=False):
     from . import get_bot
     from .model import OrderRequest
     from .utility import log_message, settings
 
     if db_path:
-        settings.SAFE_RETRY_DB_PATH = str(db_path)
-    store = safe_retry.Store(settings.SAFE_RETRY_DB_PATH)
-    cfg = safe_retry.Config(
-        getattr(settings, 'MAX_RETRY_ATTEMPTS', 3),
-        getattr(settings, 'RETRY_BASE_DELAY', 0.5),
-        getattr(settings, 'RETRY_MAX_DELAY', 8.0),
-        getattr(settings, 'RETRY_JITTER_ENABLED', True),
-        getattr(settings, 'ENTRY_SIGNAL_TTL_SECONDS', 30),
-        getattr(settings, 'MAX_ENTRY_PRICE_DEVIATION_PCT', 0.1),
-    )
-    manager = safe_retry.Manager(store, cfg)
+        settings = settings.copy(update={'SAFE_RETRY_DB_PATH': str(db_path)})
+    if execute:
+        # This CLI process owns the ledger until it exits, just like the service.
+        # Enable Safe Retry's safety prerequisites for the explicit recovery command.
+        cli_settings = settings.copy(update={
+            'SAFE_RETRY_ENABLED': True,
+            'ORDER_RECONCILIATION_ENABLED': True,
+            'DUPLICATE_SIGNAL_PROTECTION': True,
+            'PERSIST_ORDER_STATE': True,
+            'RETRY_DISCORD_ALERTS': False,
+        })
+        manager = safe_retry.get_manager(cli_settings)
+        store = manager.store
+    else:
+        store = ReadOnlyStore(settings.SAFE_RETRY_DB_PATH)
+        manager = safe_retry.Manager(store)
     return store, manager, get_bot, OrderRequest, log_message, settings
 
 
 def inspect_ledger(store: safe_retry.Store) -> dict:
-    ManagedSpot(store)
     with store.connect() as c:
         positions = [
             {
@@ -131,7 +148,6 @@ def _sell_rounding(client, market: dict, symbol: str, qty: Decimal, last: Decima
 
 
 def audit_balances(store: safe_retry.Store, bot_factory, info_factory, settings) -> list[dict]:
-    ManagedSpot(store)
     with store.connect() as c:
         rows = c.execute(
             "SELECT p.asset, r.exchange, r.account, r.base, r.quote, p.state, p.remaining "
@@ -247,7 +263,7 @@ def plan_recovery(store: safe_retry.Store, bot_factory, info_factory, settings) 
 
 
 def reconcile_events(manager: safe_retry.Manager, bot_factory, info_factory, settings, *, notify=None, execute: bool = False) -> dict:
-    core = ManagedSpot(manager.store)
+    core = ManagedSpot(manager.store) if execute else None
     snap = inspect_ledger(manager.store)
     results = []
     for ev in snap['unresolved_events']:
@@ -318,24 +334,26 @@ def reconcile_events(manager: safe_retry.Manager, bot_factory, info_factory, set
                 sell_filled=detail['filled'], sell_base_fee=detail['base_fee'],
                 sell_quote_total=detail['quote_total'], sell_fees=detail['fees'],
             )
+        def record_fill(c, state, pos_state, remaining):
+            queue_managed_alert(
+                c,
+                dedup_key=f'RECOVERY_RECONCILED:{ev["event"]}:{state}',
+                code='RECOVERY_RECONCILED', event=ev['event'], exchange=ex, base=base, quote=quote,
+                strategy_id=strat, reason=ev['reason'], side=info.side, avg_price=detail['avg_price'],
+                filled_qty=detail['filled'], quote_total=detail['quote_total'], fees=detail['fees'],
+                remaining_qty=remaining, realized_pnl=rpnl, roi_pct=roi,
+                cost_basis_complete=cb_ok, pos_state=pos_state,
+                detail=f'CLI reconcile order={detail["order_id"]}', timestamp=time.time(),
+            )
+
         st = core.settle(
             ev['event'], order_id=detail['order_id'], filled=detail['filled'], base_fee=detail['base_fee'],
             avg_price=detail['avg_price'], quote_cost=detail['quote_total'], fees=detail['fees'],
             cost_basis_complete=cb_ok, realized_pnl=rpnl, pnl_currency=quote.upper() if cb_ok else None,
+            notification=record_fill,
         )
         core.record_audit('RECONCILE_SETTLE', pos['position'], {'event': ev['event'], 'order_id': detail['order_id'], 'state': st})
-        with manager.store.connect() as c:
-            p_after = c.execute('SELECT state, remaining FROM managed_spot_positions WHERE id=?', (pos['position'],)).fetchone()
-        send_managed_alert(
-            manager.store, notify,
-            dedup_key=f'RECOVERY_RECONCILED:{ev["event"]}:{st}',
-            code='RECOVERY_RECONCILED', event=ev['event'], exchange=ex, base=base, quote=quote,
-            strategy_id=strat, reason=ev['reason'], side=info.side, avg_price=detail['avg_price'],
-            filled_qty=detail['filled'], quote_total=detail['quote_total'], fees=detail['fees'],
-            remaining_qty=quantity(p_after[1]) if p_after else None, realized_pnl=rpnl, roi_pct=roi,
-            cost_basis_complete=cb_ok, pos_state=p_after[0] if p_after else st,
-            detail=f'CLI reconcile order={detail["order_id"]}', timestamp=time.time(),
-        )
+        deliver_managed_alerts(manager.store, notify)
         results.append({'event': ev['event'], 'action': 'SETTLED', 'state': st, 'executed': True})
     return {'results': results}
 
@@ -354,7 +372,7 @@ def cleanup_sell_position(
 ) -> dict:
     if not cleanup_id or not isinstance(cleanup_id, str):
         raise ManagedError('CLEANUP_ID_REQUIRED')
-    core = ManagedSpot(manager.store)
+    core = ManagedSpot(manager.store) if execute else None
     with manager.store.connect() as c:
         p = c.execute('SELECT scope, asset, state, remaining FROM managed_spot_positions WHERE id=?', (position,)).fetchone()
         if not p:
@@ -364,7 +382,7 @@ def cleanup_sell_position(
         prior = c.execute('SELECT state, target, evidence FROM managed_spot_events WHERE id=?', (cleanup_event,)).fetchone()
         if prior and prior[0] in ('SETTLED', 'REVIEW'):
             return {'action': 'CLEANUP_SELL', 'status': f'ALREADY_{prior[0]}', 'event': cleanup_event, 'executed': False}
-        if prior and prior[0] in ('SUBMITTING', 'UNKNOWN'):
+        if prior:
             return {'action': 'CLEANUP_SELL', 'status': f'PENDING_{prior[0]}', 'event': cleanup_event, 'executed': False}
         r = c.execute('SELECT exchange, account, base, quote, strategy FROM managed_spot_routes WHERE position=?', (position,)).fetchone()
         if not r:
@@ -377,7 +395,15 @@ def cleanup_sell_position(
     if state not in (('REVIEW', 'OPEN') if allow_open else ('REVIEW',)):
         raise ManagedError('POSITION_NOT_ELIGIBLE_FOR_CLEANUP')
     if in_flight:
-        raise ManagedError('IN_FLIGHT_EVENTS_PRESENT')
+        with manager.store.connect() as c:
+            if c.execute(
+                """SELECT 1 FROM managed_spot_events e
+                   LEFT JOIN managed_spot_submission_intents i ON i.event=e.id
+                   WHERE e.position=? AND (e.state IN ('SUBMITTING','UNKNOWN') OR
+                   (e.state='QUEUED' AND (e.evidence IS NOT NULL OR
+                    i.stage NOT IN ('REQUEUED_UNSENT'))))""", (position,),
+            ).fetchone():
+                raise ManagedError('IN_FLIGHT_EVENTS_PRESENT')
     rem = quantity(rem_s)
     if rem <= 0:
         raise ManagedError('NO_REMAINING_TO_SELL')
@@ -391,6 +417,11 @@ def cleanup_sell_position(
         owned_active = sum(
             (quantity(x[0]) for x in c.execute("SELECT remaining FROM managed_spot_positions WHERE asset=? AND state NOT IN ('CLOSED','REJECTED','DUST')", (asset,)).fetchall()),
             Decimal(0),
+        )
+        owned_active += sum(
+            (quantity(row[0]) for row in c.execute(
+                "SELECT dust_qty FROM managed_spot_dust WHERE asset=? AND status='TRACKED'", (asset,),
+            )), Decimal(0),
         )
 
     info, bot, client = _symbol_bot_client(bot_factory, info_factory, exchange=ex, base=base, quote=quote, side='sell', strategy=strat)
@@ -423,8 +454,14 @@ def cleanup_sell_position(
     bot.init_info(exec_info)
     safe_id = compute_safe_id(ex, acct, strat, exec_info.unified_symbol, exec_sig)
     with manager.store.connect() as c:
+        core.discard_queued(c, position)
+        if c.execute(
+            "SELECT 1 FROM managed_spot_events WHERE position=? AND state IN ('QUEUED','SUBMITTING','UNKNOWN')",
+            (position,),
+        ).fetchone():
+            raise ManagedError('IN_FLIGHT_EVENTS_PRESENT')
         c.execute(
-            'INSERT OR IGNORE INTO managed_spot_events (id, position, asset, reason, requested, state, target, evidence) VALUES (?,?,?,?,?,?,?,?)',
+            'INSERT INTO managed_spot_events (id, position, asset, reason, requested, state, target, evidence) VALUES (?,?,?,?,?,?,?,?)',
             (cleanup_event, position, asset, 'HL_EXIT', str(rem), 'SUBMITTING', str(rounded), None),
         )
         c.execute(
@@ -470,10 +507,22 @@ def cleanup_sell_position(
         sell_filled=detail['filled'], sell_base_fee=detail['base_fee'],
         sell_quote_total=detail['quote_total'], sell_fees=detail['fees'],
     )
-    st = core.settle(
+    def record_fill(c, state, pos_state, remaining):
+        queue_managed_alert(
+            c,
+            dedup_key=f'RECOVERY_CLEANUP_SELL:{cleanup_event}',
+            code='RECOVERY_CLEANUP_SELL', event=cleanup_event, exchange=ex, base=base, quote=quote,
+            strategy_id=strat, reason='CLI_CLEANUP_SELL', side='sell', avg_price=detail['avg_price'],
+            filled_qty=detail['filled'], quote_total=detail['quote_total'], fees=detail['fees'],
+            remaining_qty=remaining, realized_pnl=rpnl, roi_pct=roi,
+            cost_basis_complete=cb_ok, pos_state=pos_state, detail=f'cleanup_id={cleanup_id}', timestamp=time.time(),
+        )
+
+    core.settle(
         cleanup_event, order_id=detail['order_id'], filled=detail['filled'], base_fee=detail['base_fee'],
         avg_price=detail['avg_price'], quote_cost=detail['quote_total'], fees=detail['fees'],
         cost_basis_complete=cb_ok, realized_pnl=rpnl, pnl_currency=quote.upper() if cb_ok else None,
+        notification=record_fill,
     )
     with manager.store.connect() as c:
         p_after = c.execute('SELECT state, remaining FROM managed_spot_positions WHERE id=?', (position,)).fetchone()
@@ -481,15 +530,7 @@ def cleanup_sell_position(
         'cleanup_id': cleanup_id, 'order_id': detail['order_id'], 'filled': str(detail['filled']),
         'post_state': p_after[0], 'post_remaining': p_after[1],
     })
-    send_managed_alert(
-        manager.store, notify,
-        dedup_key=f'RECOVERY_CLEANUP_SELL:{cleanup_event}',
-        code='RECOVERY_CLEANUP_SELL', event=cleanup_event, exchange=ex, base=base, quote=quote,
-        strategy_id=strat, reason='CLI_CLEANUP_SELL', side='sell', avg_price=detail['avg_price'],
-        filled_qty=detail['filled'], quote_total=detail['quote_total'], fees=detail['fees'],
-        remaining_qty=quantity(p_after[1]), realized_pnl=rpnl, roi_pct=roi,
-        cost_basis_complete=cb_ok, pos_state=p_after[0], detail=f'cleanup_id={cleanup_id}', timestamp=time.time(),
-    )
+    deliver_managed_alerts(manager.store, notify)
     return {
         'action': 'CLEANUP_SELL',
         'position': position,
@@ -510,7 +551,7 @@ def track_dust_position(
     notify=None,
     execute: bool = False,
 ) -> dict:
-    core = ManagedSpot(store)
+    core = ManagedSpot(store) if execute else None
     with store.connect() as c:
         p = c.execute('SELECT state, remaining FROM managed_spot_positions WHERE id=?', (position,)).fetchone()
         if not p:
@@ -555,27 +596,10 @@ def handover_position(
     notify=None,
     execute: bool = False,
 ) -> dict:
-    core = ManagedSpot(manager.store)
     if bool(to_strategy_id) == bool(close_with_sell):
         raise ManagedError('SPECIFY_EXACTLY_ONE_HANDOVER_MODE')
-    with manager.store.connect() as c:
-        p = c.execute('SELECT state, remaining FROM managed_spot_positions WHERE id=?', (position,)).fetchone()
-        r = c.execute('SELECT exchange, account, base, quote, strategy FROM managed_spot_routes WHERE position=?', (position,)).fetchone()
-    if not p or not r:
-        raise ManagedError('UNKNOWN_POSITION')
-    ex, _, base, quote, old_strat = r
     if to_strategy_id:
-        if not execute:
-            return {'action': 'HANDOVER_DRY_RUN', 'position': position, 'from_strategy': old_strat, 'to_strategy': to_strategy_id, 'remaining': p[1], 'executed': False}
-        new_scope = core.handover_position(position, to_strategy_id)
-        send_managed_alert(
-            manager.store, notify,
-            dedup_key=f'RECOVERY_HANDOVER:{position}:{new_scope}',
-            code='RECOVERY_HANDOVER', event=position, exchange=ex, base=base, quote=quote,
-            strategy_id=to_strategy_id, reason='CLI_HANDOVER', remaining_qty=quantity(p[1]),
-            pos_state=p[0], detail=f'from={old_strat}', timestamp=time.time(),
-        )
-        return {'action': 'HANDOVER_TRANSFERRED', 'position': position, 'new_scope': new_scope, 'to_strategy': to_strategy_id, 'executed': True}
+        raise ManagedError('HANDOVER_REQUIRES_VERIFIED_CLOSE')
     return cleanup_sell_position(
         manager, bot_factory, info_factory, settings,
         position=position, cleanup_id=cleanup_id or '', notify=notify, execute=execute, allow_open=True,
@@ -606,7 +630,16 @@ def main(argv=None) -> int:
     ho.add_argument('--execute', action='store_true')
 
     args = parser.parse_args(argv)
-    store, manager, bot_factory, info_factory, log_msg, settings = _load_runtime(args.db)
+    execute = getattr(args, 'execute', False)
+    try:
+        return _run_command(args, execute)
+    except (ManagedError, OSError, sqlite3.Error, safe_retry.SafetyError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+def _run_command(args, execute):
+    store, manager, bot_factory, info_factory, log_msg, settings = _load_runtime(args.db, execute=execute)
     if args.cmd == 'inspect':
         out = inspect_ledger(store)
     elif args.cmd == 'balance-audit':

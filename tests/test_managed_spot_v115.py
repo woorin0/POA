@@ -550,6 +550,14 @@ def test_v115_admin_cli_review_dust_shortfall_cleanup_and_handover(tmp_path):
     td_res = cli.track_dust_position(store, bot_factory, OrderRequest, position=pos_b, execute=True)
     assert td_res["executed"] is True and td_res["dust_qty"] == "0.000005"
 
+    life = "DualLong|AUTO1|CLEAN_C|HL|1|1"
+    queued, state = spot.enqueue(
+        exchange="BINANCE", account=acct, base="BTC", quote="USDT",
+        strategy_id="DualLong|AUTO1|CLEAN_C", lifecycle=life, signal_id=life + "|HL_EXIT|LATE",
+        order_name="HL_EXIT|" + life + "|LATE", side="sell", amount="0.004",
+    )
+    assert state == "QUEUED"
+
     # 4. cleanup-sell sells ONLY pos_c remaining (0.004), NEVER whole wallet, and is idempotent on replay
     reports = []
     cs_res = cli.cleanup_sell_position(manager, bot_factory, OrderRequest, settings, position=pos_c, cleanup_id="run1", notify=reports.append, execute=True)
@@ -557,22 +565,37 @@ def test_v115_admin_cli_review_dust_shortfall_cleanup_and_handover(tmp_path):
     assert client.calls == [("sell", Decimal("0.004"))]
     assert cli.cleanup_sell_position(manager, bot_factory, OrderRequest, settings, position=pos_c, cleanup_id="run1", execute=True)["status"] == "ALREADY_SETTLED"
     assert len(client.calls) == 1
-
-    # 5. handover transfers STRATA ownership cleanly on alert/instance recreation
-    ho_res = cli.handover_position(manager, bot_factory, OrderRequest, settings, position=pos_a, to_strategy_id="DualLong|AUTO1|STRATA|instance=v2", execute=True)
-    assert ho_res["executed"] is True
-    # New instance can now close STRATA via webhook!
-    sl_a = OrderRequest(
-        exchange="BINANCE", base="BTC", quote="USDT", side="sell", amount=0.012,
-        strategy_id="DualLong|AUTO1|STRATA|instance=v2",
-        position_lifecycle_id="DualLong|AUTO1|STRATA|HL|1|1",
-        signal_id="DualLong|AUTO1|STRATA|HL|1|1|SL|FULL",
-        order_name="HL_SL|DualLong|AUTO1|STRATA|HL|1|1|SL2",
-        signal_sent_at=_utc_iso(0),
-    )
-    # Verify route updated cleanly in DB
     with store.connect() as c:
-        assert c.execute("SELECT strategy FROM managed_spot_routes WHERE position=?", (pos_a,)).fetchone() == ("DualLong|AUTO1|STRATA|instance=v2",)
+        assert c.execute("SELECT state FROM managed_spot_events WHERE id=?", (queued,)).fetchone() == ("REJECTED",)
+
+    # 5. A recreated alert requires a new lifecycle after evidence-based close.
+    with pytest.raises(ManagedError, match="HANDOVER_REQUIRES_VERIFIED_CLOSE"):
+        cli.handover_position(manager, bot_factory, OrderRequest, settings, position=pos_a,
+                              to_strategy_id="DualLong|AUTO1|STRATA|instance=v2", execute=True)
+    closed = cli.handover_position(manager, bot_factory, OrderRequest, settings, position=pos_a,
+                                   close_with_sell=True, cleanup_id="strata-close", execute=True)
+    assert closed["post_state"] == "CLOSED"
+    assert len(client.calls) == 2
+    old_strategy = "DualLong|AUTO1|STRATA"
+    new_strategy = old_strategy + "|instance=v2"
+    def enqueue_stop(strategy):
+        life = strategy + "|HL|1|1"
+        return spot.enqueue(exchange="BINANCE", account=acct, base="BTC", quote="USDT",
+                            strategy_id=strategy, lifecycle=life, signal_id=life + "|SL|FULL",
+                            order_name="HL_SL|" + life + "|SL1", side="sell", amount="0.012")
+    life = new_strategy + "|HL|1|1"
+    new_event, _ = spot.enqueue(exchange="BINANCE", account=acct, base="BTC", quote="USDT",
+                                strategy_id=new_strategy, lifecycle=life, signal_id=life + "|HL_ENTRY|ENTRY",
+                                order_name="HL_ENTRY|" + life + "|ENTRY", side="buy", amount="0.012")
+    spot.claim(asset_hash, lambda q: q, Decimal(1), expected_event=new_event)
+    spot.settle(new_event, order_id="new-instance-buy", filled="0.012", base_fee="0")
+    old_stop, state = enqueue_stop(old_strategy)
+    assert state == "REJECTED"
+    assert enqueue_stop(old_strategy) == (old_stop, "REJECTED")
+    with store.connect() as c:
+        assert c.execute("SELECT strategy FROM managed_spot_routes WHERE position=?", (pos_a,)).fetchone() == (old_strategy,)
+        assert c.execute("SELECT remaining FROM managed_spot_positions WHERE id=(SELECT position FROM managed_spot_events WHERE id=?)",
+                         (new_event,)).fetchone() == ("0.012",)
         assert len(c.execute("SELECT * FROM managed_spot_admin_audit").fetchall()) >= 3
 
 
@@ -632,3 +655,74 @@ def test_v115_fee_buffer_instance_isolation_and_disabled_legacy_guard(full_app):
         )
         assert r_eth.status_code == 200 and r_eth.json() == {"result": "success"}
         assert len(broker.calls) == calls_before + 1
+
+def test_legacy_ledger_error_blocks_http_orders(full_app, tmp_path, monkeypatch):
+    app_mod, settings = full_app.main, full_app.settings
+    broker = full_app.brokers["BINANCE"]
+    legacy = {"password": PASSWORD, "exchange": "BINANCE", "base": "BTC",
+              "quote": "USDT", "side": "buy", "amount": 0.01}
+    corrupt = tmp_path / "corrupt.sqlite3"
+    corrupt.write_bytes(b"invalid SQLite file" * 100)
+    with TestClient(app_mod.app) as client:
+        active = client.post("/order", json=spot_minimal_payload(cycle="guarded"))
+        assert active.status_code == 202
+        wait_until(lambda: len(broker.calls) == 1)
+        assert client.post("/order", json=legacy).status_code == 409
+        assert len(broker.calls) == 1
+    settings.MANAGED_SPOT_ENABLED = settings.SAFE_RETRY_ENABLED = False
+    settings.SAFE_RETRY_DB_PATH = str(corrupt)
+    with TestClient(app_mod.app) as client:
+        response = client.post("/order", json=legacy)
+        assert response.status_code == 503
+        assert response.json()["code"] == "MANAGED_LEDGER_UNAVAILABLE"
+        assert len(broker.calls) == 1
+        settings.SAFE_RETRY_DB_PATH = str(tmp_path / "absent.sqlite3")
+        assert client.post("/order", json=legacy).status_code == 200
+        assert len(broker.calls) == 2
+
+
+def test_cli_read_only_and_process_ownership(tmp_path, monkeypatch):
+    import os
+    import subprocess
+    from exchange.utility import settings
+
+    db = tmp_path / "ownership.sqlite3"
+    store, *_ = cli._load_runtime(str(db))
+    with pytest.raises(sqlite3.OperationalError):
+        with store.connect():
+            pass
+    assert not db.exists()
+
+    store = safe_retry.Store(db)
+    ManagedSpot(store)
+    baseline = db.read_bytes()
+    reader, *_ = cli._load_runtime(str(db))
+    assert cli.inspect_ledger(reader)["positions"] == []
+    assert db.read_bytes() == baseline
+
+    child = """
+import sys
+from harness import setup
+setup()
+from exchange.managed_spot_cli import main
+raise SystemExit(main(['--db', sys.argv[1], 'reconcile', '--execute']))
+"""
+    env = dict(os.environ, PYTHONPATH=f"{ROOT / 'tests'}{os.pathsep}{ROOT}")
+    monkeypatch.setattr(safe_retry, "_manager", None)
+    monkeypatch.setattr(safe_retry, "_lock_file", None)
+    owner_settings = settings.copy(update={
+        "SAFE_RETRY_DB_PATH": str(db), "SAFE_RETRY_ENABLED": True,
+        "ORDER_RECONCILIATION_ENABLED": True, "DUPLICATE_SIGNAL_PROTECTION": True,
+        "PERSIST_ORDER_STATE": True,
+    })
+    safe_retry.get_manager(owner_settings)
+    try:
+        held = subprocess.run([sys.executable, "-c", child, str(db)], env=env,
+                              capture_output=True, text=True, timeout=15)
+        assert held.returncode == 1
+        assert db.read_bytes() == baseline
+    finally:
+        safe_retry._lock_file.close()
+    released = subprocess.run([sys.executable, "-c", child, str(db)], env=env,
+                              capture_output=True, text=True, timeout=15)
+    assert released.returncode == 0, released.stderr

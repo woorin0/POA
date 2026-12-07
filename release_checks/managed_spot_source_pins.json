@@ -1,9 +1,9 @@
 {
-  "main.py": "ff7667877d8e04eeccb543a9a2ba5ebe26ae5feead7d7f70e5cdd29383b47853",
+  "main.py": "d05babf9685f89ecd70d8e98268917fd016f1f0fbc3bcaee58f0e84953e42d14",
   "exchange/model/schemas.py": "1b6cfa199ae44eb8f63fa6ed8a8c3e2882edf010fa1229b62c5a6ca34aaa1f03",
-  "exchange/managed_spot.py": "9b105cc4f13f85770db92ac706742e74054f213f03c4c0982f58804cd8cc40c7",
-  "exchange/managed_spot_worker.py": "be298e1247269c76120f39e2d90da4db182fa3b0e65e762b4ab0cbb362c126d5",
+  "exchange/managed_spot.py": "505bd90d158b1620d129db63a5c9cc688e1a398c0eea0892eabaf4efaaaf58ac",
+  "exchange/managed_spot_worker.py": "3a94185c907bb5e5b0cb7af3ccbb6134c4507bf1474e423118b5f73b0559e169",
   "exchange/managed_spot_venues.py": "13049a383bd824900f9b52bbed9b5901d8ddf2602728de2d1d601c8225ac02f0",
-  "exchange/managed_spot_alerts.py": "150db051d928e93cbace177b0d274cb6a56a5ccb46e161c96bedc158c921a536",
-  "exchange/managed_spot_cli.py": "47e9f1197c9f693d39a0da2bfe2af13bfb496edcde287f463a8aaa97ec2b0e40"
+  "exchange/managed_spot_alerts.py": "8a096b2cb3d13b5b1d2e07ad0c5e860f3a7c629260729d736dc9e3b9e58b76f7",
+  "exchange/managed_spot_cli.py": "5c5052280c994572cee3b5950354bf44ab5527c4d4bf9142c61798dfa955e6c5"
 }

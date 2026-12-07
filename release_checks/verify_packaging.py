@@ -42,7 +42,10 @@ def verify():
     units = [v for k, v in files.items() if k.endswith('.service.staged')]
     assert len(units) == 2 and all('ExecStartPre=/usr/bin/false' in u and 'Restart=no' in u for u in units)
     assert set(config) == {'install_mode', 'repo_ref', 'release_manifest_sha256'}
-    print('PRODUCT_COMMIT_B='+commit+'; MANIFEST_SHA256='+digest+'; PACKAGING=PASS')
+    from deployment.ubuntu22_turnkey_build import create
+    user_data = ROOT/'deployment/poa_managed_spot_ubuntu22_USER_DATA.yaml'
+    assert user_data.read_bytes() == create(commit, digest).encode('utf-8')
+    print('PRODUCT_COMMIT_A='+commit+'; MANIFEST_SHA256='+digest+'; PACKAGING=PASS')
 
 
 if __name__ == '__main__':

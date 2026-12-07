@@ -226,9 +226,8 @@ def build_managed_spot_embed(
     return content, embed
 
 
-def send_managed_alert(
-    store,
-    notify,
+def queue_managed_alert(
+    c,
     *,
     dedup_key: str,
     code: str,
@@ -253,8 +252,8 @@ def send_managed_alert(
     pos_state: str | None = None,
     detail: str = '',
     timestamp: float | None = None,
-) -> bool:
-    """Persist notification dedup key first, then best-effort emit to Discord without raising."""
+) -> None:
+    """Record the rendered payload in the caller’s transaction."""
     now_ts = time.time() if timestamp is None else float(timestamp)
     content, embed = build_managed_spot_embed(
         code=code, event=event, exchange=exchange, base=base, quote=quote,
@@ -266,33 +265,61 @@ def send_managed_alert(
         detail=detail, timestamp=now_ts,
     )
     payload_json = json.dumps({'content': content, 'embed': getattr(embed, 'data', None)}, ensure_ascii=True, sort_keys=True)
+    c.execute(
+        'INSERT OR IGNORE INTO managed_spot_notifications '
+        '(dedup_key, event, kind, state, payload_json, created_at, sent_at) VALUES (?,?,?,?,?,?,NULL)',
+        (dedup_key, event, code, pos_state or code, payload_json, now_ts),
+    )
+
+
+def send_managed_alert(store, notify, **alert):
     with store.connect() as c:
-        existing = c.execute('SELECT sent_at FROM managed_spot_notifications WHERE dedup_key=?', (dedup_key,)).fetchone()
-        if existing and existing[0] is not None:
-            return False
-        if not existing:
-            c.execute(
-                'INSERT INTO managed_spot_notifications (dedup_key, event, kind, state, payload_json, created_at, sent_at) VALUES (?,?,?,?,?,?,NULL)',
-                (dedup_key, event, code, pos_state or code, payload_json, now_ts),
-            )
+        queue_managed_alert(c, **alert)
+    return deliver_managed_alerts(store, notify, dedup_key=alert['dedup_key'])
+
+
+def deliver_managed_alerts(store, notify, *, dedup_key=None):
+    """Retry persisted alerts. A crash after Discord accepts can duplicate delivery."""
     if notify is None:
         return False
-    try:
-        lm_globals = getattr(notify, '__globals__', None)
-        lm_hook = lm_globals.get('hook') if isinstance(lm_globals, dict) and getattr(notify, '__name__', '') == 'log_message' else None
-        if lm_hook is not None and callable(getattr(lm_hook, 'send', None)):
-            lm_hook.send(content, embed=embed)
-        else:
-            try:
-                notify(content, embed=embed)
-            except TypeError:
-                notify(content)
-    except Exception:
-        logging.getLogger(__name__).warning('MANAGED_SPOT_DISCORD_FAILED %s %s', code, event[:12])
+    lm_globals = getattr(notify, '__globals__', None)
+    hook = lm_globals.get('hook') if getattr(notify, '__name__', '') == 'log_message' and lm_globals else None
+    if getattr(notify, '__name__', '') == 'log_message' and hook is None:
         return False
-    try:
+    now = time.time()
+    with store.connect() as c:
+        rows = c.execute(
+            'SELECT dedup_key, kind, payload_json, attempts FROM managed_spot_notifications '
+            'WHERE sent_at IS NULL AND attempts < 5 AND next_attempt_at <= ? '
+            'AND (? IS NULL OR dedup_key=?) ORDER BY created_at LIMIT 20',
+            (now, dedup_key, dedup_key),
+        ).fetchall()
+    sent = False
+    for key, code, raw, attempts in rows:
         with store.connect() as c:
-            c.execute('UPDATE managed_spot_notifications SET sent_at=? WHERE dedup_key=?', (time.time(), dedup_key))
-    except Exception:
-        pass
-    return True
+            claimed = c.execute(
+                'UPDATE managed_spot_notifications SET attempts=attempts+1,next_attempt_at=? '
+                'WHERE dedup_key=? AND attempts=? AND sent_at IS NULL',
+                (now + 2 ** attempts, key, attempts),
+            ).rowcount
+        if not claimed:
+            continue
+        try:
+            payload = json.loads(raw)
+            embed = None
+            if payload['embed'] is not None:
+                embed = Embed(**payload['embed'])
+            if hook is not None:
+                hook.send(payload['content'], embed=embed)
+            else:
+                try:
+                    notify(payload['content'], embed=embed)
+                except TypeError:
+                    notify(payload['content'])
+        except Exception:
+            logging.getLogger(__name__).warning('MANAGED_SPOT_DISCORD_FAILED %s', code)
+            continue
+        with store.connect() as c:
+            c.execute('UPDATE managed_spot_notifications SET sent_at=? WHERE dedup_key=?', (time.time(), key))
+        sent = True
+    return sent

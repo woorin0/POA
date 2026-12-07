@@ -205,3 +205,49 @@ def test_lifecycle_metadata_never_falls_through_to_legacy(setup):
     factory,c,_,_=setup;w=factory();r=request();r.strategy_id='other';r.position_lifecycle_id='bad-lifecycle'
     assert route_request(r,w)[0]==409
     assert not c.calls
+
+
+def test_restart_rejects_proven_unsent_entry_after_final(setup):
+    factory, client, manager, _ = setup
+    worker = factory()
+    entry, _ = worker.enqueue(request())
+    asset = worker._rows(("QUEUED",))[0][1]
+    assert worker.core.claim(asset, lambda qty: qty, Decimal(1), expected_event=entry)
+    partial, _ = worker.enqueue(request("HL_TP_PARTIAL", ".006", stage="INITIAL"))
+    final, _ = worker.enqueue(request("HL_SL", stage="SL1"))
+    factory().step()
+    assert not client.calls
+    with manager.store.connect() as c:
+        for event in (entry, partial, final):
+            assert c.execute("SELECT state FROM managed_spot_events WHERE id=?", (event,)).fetchone() == ("REJECTED",)
+
+
+def test_fill_outbox_recovers_after_commit_and_discord_failure(setup):
+    from exchange.managed_spot_alerts import deliver_managed_alerts
+
+    factory, client, manager, reports = setup
+    worker = factory()
+    attempts = []
+
+    def discord_down(message, **kwargs):
+        attempts.append(message)
+        raise OSError("Discord unavailable")
+
+    worker.notify = None  # Stop after commit, before delivery.
+    event, _ = worker.enqueue(request())
+    worker.step()
+    with manager.store.connect() as c:
+        assert c.execute("SELECT state FROM managed_spot_events WHERE id=?", (event,)).fetchone() == ("SETTLED",)
+        assert c.execute("SELECT attempts,sent_at FROM managed_spot_notifications WHERE event=?", (event,)).fetchone() == (0, None)
+    assert not deliver_managed_alerts(manager.store, discord_down)
+    assert not deliver_managed_alerts(manager.store, discord_down)
+    assert len(attempts) == 1
+    with manager.store.connect() as c:
+        c.execute("UPDATE managed_spot_notifications SET next_attempt_at=0 WHERE event=?", (event,))
+    restarted = factory()
+    restarted.step()
+    restarted.step()
+    assert len(client.calls) == 1
+    assert len([message for message in reports if "FILL_SETTLED" in message]) == 1
+    with manager.store.connect() as c:
+        assert c.execute("SELECT attempts,sent_at IS NOT NULL FROM managed_spot_notifications WHERE event=?", (event,)).fetchone() == (2, 1)

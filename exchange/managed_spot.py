@@ -136,6 +136,11 @@ class ManagedSpot:
                 'dedup_key TEXT PRIMARY KEY, event TEXT, kind TEXT NOT NULL, state TEXT NOT NULL, '
                 'payload_json TEXT NOT NULL, created_at REAL NOT NULL, sent_at REAL)'
             )
+            columns = {row[1] for row in c.execute('PRAGMA table_info(managed_spot_notifications)')}
+            if 'attempts' not in columns:
+                c.execute('ALTER TABLE managed_spot_notifications ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
+            if 'next_attempt_at' not in columns:
+                c.execute('ALTER TABLE managed_spot_notifications ADD COLUMN next_attempt_at REAL NOT NULL DEFAULT 0')
             c.execute(
                 'CREATE TABLE IF NOT EXISTS managed_spot_admin_audit ('
                 'id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL, position TEXT, '
@@ -357,16 +362,47 @@ class ManagedSpot:
             'reserved_quote': row[3],
         }
 
+    def discard_queued(self, c, position):
+        """Reject waiting events only when no exchange submission is possible."""
+        c.execute(
+            """UPDATE managed_spot_events SET state='REJECTED', target=NULL
+               WHERE position=? AND state='QUEUED' AND evidence IS NULL
+               AND NOT EXISTS (
+                   SELECT 1 FROM managed_spot_submission_intents i
+                   WHERE i.event=managed_spot_events.id AND i.stage!='REQUEUED_UNSENT'
+               )""", (position,),
+        )
+
     def requeue_proven_unsent(self, event, *, increment_retry_seq=False, updated_at=None):
         """Safely return an event to QUEUED only when proven not submitted to exchange."""
         now_ts = time.time() if updated_at is None else float(updated_at)
         with self.store.connect() as c:
-            ev = c.execute('SELECT state, evidence FROM managed_spot_events WHERE id=?', (event,)).fetchone()
+            ev = c.execute('SELECT state, evidence, position, reason FROM managed_spot_events WHERE id=?', (event,)).fetchone()
             intent = c.execute('SELECT stage, retry_seq FROM managed_spot_submission_intents WHERE event=?', (event,)).fetchone()
             if not ev or ev[0] != 'SUBMITTING' or ev[1] is not None:
                 raise ManagedError('UNPROVEN_REQUEUE_BLOCKED')
             if not intent or intent[0] != 'CLAIMED_PRE_SAFE':
                 raise ManagedError('UNPROVEN_REQUEUE_BLOCKED')
+            position, reason = ev[2:]
+            pstate, remaining = c.execute(
+                'SELECT state,remaining FROM managed_spot_positions WHERE id=?', (position,),
+            ).fetchone()
+            final_received = any(
+                row[0] in FINAL for row in c.execute(
+                    'SELECT reason FROM managed_spot_events WHERE position=?', (position,),
+                )
+            )
+            if reason in ENTRY and (pstate != 'PENDING' or final_received):
+                c.execute("UPDATE managed_spot_events SET state='REJECTED',target=NULL WHERE id=?", (event,))
+                c.execute(
+                    "UPDATE managed_spot_submission_intents SET stage='CANCELLED_UNSENT',reserved_quote='0',updated_at=? WHERE event=?",
+                    (now_ts, event),
+                )
+                if pstate == 'PENDING' and not quantity(remaining):
+                    c.execute("UPDATE managed_spot_positions SET state='REJECTED',tv_remaining='0' WHERE id=?", (position,))
+                if pstate in ('PENDING', 'CLOSED', 'REJECTED', 'DUST'):
+                    self.discard_queued(c, position)
+                return None
             new_seq = int(intent[1]) + (1 if increment_retry_seq else 0)
             c.execute("UPDATE managed_spot_events SET state='QUEUED', target=NULL WHERE id=?", (event,))
             c.execute(
@@ -392,7 +428,7 @@ class ManagedSpot:
 
     def settle(self, event, *, order_id, filled, base_fee,
                avg_price=None, quote_cost=None, fees=None,
-               cost_basis_complete=None, realized_pnl=None, pnl_currency=None, updated_at=None):
+               cost_basis_complete=None, realized_pnl=None, pnl_currency=None, updated_at=None, notification=None):
         """Only terminal verified exchange evidence; base_fee is explicit, zero if proven.
         No estimates, no automatic resend, no implicit account-wide liquidation.
         """
@@ -462,6 +498,8 @@ class ManagedSpot:
                     event,
                 ),
             )
+            if notification is not None:
+                notification(c, state, pstate, remaining)
             return state
 
     def _reject(self, c, event, pos, reason, q, tv, remaining, *, reject_state='REJECTED'):
@@ -498,6 +536,7 @@ class ManagedSpot:
             rem = quantity(remaining_raw)
             if state != 'REVIEW' or rem <= 0:
                 raise ManagedError('INVALID_DUST_STATE')
+            self.discard_queued(c, position)
             if c.execute("SELECT 1 FROM managed_spot_events WHERE position=? AND state IN ('QUEUED','SUBMITTING','UNKNOWN')", (position,)).fetchone():
                 raise ManagedError('IN_FLIGHT_EVENTS_PRESENT')
             r = c.execute('SELECT exchange, account, base, quote, strategy FROM managed_spot_routes WHERE position=?', (position,)).fetchone()
@@ -519,36 +558,8 @@ class ManagedSpot:
             return dust_id, rem
 
     def handover_position(self, position, new_strategy_id: str, *, recorded_at=None):
-        """Explicitly transfer an OPEN/REVIEW position scope to a new strategy/instance ID after alert recreation."""
-        if not isinstance(new_strategy_id, str) or not new_strategy_id.startswith('DualLong|AUTO1|'):
-            raise ManagedError('INVALID_STRATEGY_ID')
-        now_ts = time.time() if recorded_at is None else float(recorded_at)
-        with self.store.connect() as c:
-            p = c.execute('SELECT scope, asset, state, remaining FROM managed_spot_positions WHERE id=?', (position,)).fetchone()
-            if not p:
-                raise ManagedError('UNKNOWN_POSITION')
-            old_scope, asset, state, remaining = p
-            if state not in ('OPEN', 'REVIEW') or quantity(remaining) <= 0:
-                raise ManagedError('INVALID_HANDOVER_STATE')
-            if c.execute("SELECT 1 FROM managed_spot_events WHERE position=? AND state IN ('SUBMITTING','UNKNOWN')", (position,)).fetchone():
-                raise ManagedError('IN_FLIGHT_EVENTS_PRESENT')
-            r = c.execute('SELECT exchange, account, base, quote, strategy FROM managed_spot_routes WHERE position=?', (position,)).fetchone()
-            if not r:
-                raise ManagedError('MISSING_POSITION_ROUTE')
-            exch, acct, base, quote, old_strat = r
-            new_scope = key(asset, quote.upper(), new_strategy_id)
-            if new_scope != old_scope and c.execute(
-                "SELECT 1 FROM managed_spot_positions WHERE scope=? AND id!=? AND state NOT IN ('CLOSED','REJECTED','DUST')",
-                (new_scope, position),
-            ).fetchone():
-                raise ManagedError('TARGET_SCOPE_ACTIVE_POSITION')
-            c.execute('UPDATE managed_spot_positions SET scope=? WHERE id=?', (new_scope, position))
-            c.execute('UPDATE managed_spot_routes SET strategy=? WHERE position=?', (new_strategy_id, position))
-            c.execute(
-                'INSERT INTO managed_spot_admin_audit (action, position, detail_json, created_at) VALUES (?,?,?,?)',
-                ('HANDOVER', position, json.dumps({'from_strategy': old_strat, 'to_strategy': new_strategy_id, 'remaining': remaining}), now_ts),
-            )
-            return new_scope
+        """Dual Long resets its simulated position when an alert is recreated."""
+        raise ManagedError('HANDOVER_REQUIRES_VERIFIED_CLOSE')
 
     def record_audit(self, action: str, position: str | None, detail: dict, *, created_at=None):
         now_ts = time.time() if created_at is None else float(created_at)

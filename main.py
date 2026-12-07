@@ -426,7 +426,7 @@ async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
 
     import asyncio
     from exchange.managed_spot_worker import (
-        GATE, ManagedError, has_active_managed_positions,
+        GATE, ManagedError,
         legacy_asset_guard_from_settings, managed, route_request,
     )
     worker = getattr(app.state, "managed_worker", None) if getattr(settings, "MANAGED_SPOT_ENABLED", False) else None
@@ -436,15 +436,15 @@ async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
         code, body = await asyncio.to_thread(route_request, order_info, worker)
         return ORJSONResponse(body, status_code=code)
     if worker is None:
-        if order_info.is_crypto and has_active_managed_positions(settings):
+        if order_info.is_crypto:
             def disabled_guarded_legacy():
                 with GATE:
                     try:
                         legacy_asset_guard_from_settings(order_info, settings)
                     except ManagedError as exc:
-                        return ORJSONResponse({"result": "error", "code": str(exc)}, status_code=409)
+                        return ORJSONResponse({"result": "error", "code": str(exc)}, status_code=503 if str(exc) == 'MANAGED_LEDGER_UNAVAILABLE' else 409)
                     return _legacy_order()
-            return await asyncio.to_thread(disabled_guarded_legacy)
+            return disabled_guarded_legacy()
         return _legacy_order()
 
     def guarded_legacy():

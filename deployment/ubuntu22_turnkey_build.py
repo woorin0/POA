@@ -97,7 +97,7 @@ def create(commit: str, manifest_digest: str | None = None) -> str:
         "timezone": "UTC",
         "packages": ["python3", "ca-certificates"],
         "write_files": [],
-        "runcmd": [["bash", "-euc",
+        "runcmd": [["bash", "-euo", "pipefail", "-c",
                     "umask 077; python3 /usr/local/lib/poa/bootstrap-ubuntu22.py"]],
         "final_message": (
             "STAGED_READY_NO_TRADES. To configure: "

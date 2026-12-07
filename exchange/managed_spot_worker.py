@@ -9,13 +9,14 @@ import logging
 import os
 from pathlib import Path
 import sqlite3
+from types import SimpleNamespace
 import threading
 import time
 from urllib.parse import quote as url_quote
 
 from . import safe_retry
 from .managed_spot import ENTRY, ManagedError, ManagedSpot, quantity
-from .managed_spot_alerts import compute_position_realized_pnl, send_managed_alert
+from .managed_spot_alerts import compute_position_realized_pnl, deliver_managed_alerts, queue_managed_alert, send_managed_alert
 from .managed_spot_venues import (
     ManagedSafeAdapter,
     execute_managed_bitget,
@@ -51,51 +52,37 @@ def fill_evidence(client, row, base):
     return detail['order_id'], detail['filled'], detail['base_fee']
 
 
-def has_active_managed_positions(settings) -> bool:
-    """Read-only check whether safe_orders.sqlite3 currently holds active managed positions."""
-    db_path = getattr(settings, 'SAFE_RETRY_DB_PATH', None)
-    if not isinstance(db_path, str) or not db_path:
-        return False
-    p = Path(db_path)
-    if not p.is_file() or p.stat().st_size == 0:
-        return False
-    try:
-        uri = 'file:' + url_quote(str(p.resolve()), safe='/:') + '?mode=ro'
-        con = sqlite3.connect(uri, uri=True, timeout=2)
-        try:
-            exists = con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_spot_positions'"
-            ).fetchone()
-            if not exists:
-                return False
-            active = con.execute(
-                "SELECT 1 FROM managed_spot_positions WHERE state NOT IN ('CLOSED','REJECTED','DUST') LIMIT 1"
-            ).fetchone()
-            return bool(active)
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return False
-
-
 def legacy_asset_guard_from_settings(info, settings) -> None:
     """Protect active managed positions from Legacy orders even when MANAGED_SPOT_ENABLED=False."""
     if not getattr(info, 'is_crypto', False):
         return
     db_path = getattr(settings, 'SAFE_RETRY_DB_PATH', None)
-    if not isinstance(db_path, str) or not db_path:
+    if not isinstance(db_path, (str, Path)) or not db_path:
         return
     p = Path(db_path)
-    if not p.is_file() or p.stat().st_size == 0:
+    try:
+        p.stat()
+    except FileNotFoundError:
         return
+    except OSError as exc:
+        raise ManagedError('MANAGED_LEDGER_UNAVAILABLE') from exc
     try:
         uri = 'file:' + url_quote(str(p.resolve()), safe='/:') + '?mode=ro'
         con = sqlite3.connect(uri, uri=True, timeout=2)
         try:
             if not con.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_spot_routes'"
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='managed_spot_positions'"
             ).fetchone():
                 return
+            if con.execute(
+                "SELECT 1 FROM managed_spot_positions p WHERE p.state NOT IN ('CLOSED','REJECTED','DUST') LIMIT 1"
+            ).fetchone() is None:
+                return
+            if con.execute(
+                "SELECT 1 FROM managed_spot_positions p LEFT JOIN managed_spot_routes r ON p.id=r.position "
+                "WHERE p.state NOT IN ('CLOSED','REJECTED','DUST') AND r.position IS NULL LIMIT 1"
+            ).fetchone():
+                raise ManagedError('MANAGED_LEDGER_UNAVAILABLE')
             rows = con.execute(
                 "SELECT r.account, r.base FROM managed_spot_routes r "
                 "JOIN managed_spot_positions p ON p.id=r.position "
@@ -104,11 +91,12 @@ def legacy_asset_guard_from_settings(info, settings) -> None:
             ).fetchall()
         finally:
             con.close()
-    except sqlite3.Error:
-        return
+    except (sqlite3.Error, OSError) as exc:
+        raise ManagedError('MANAGED_LEDGER_UNAVAILABLE') from exc
     if not rows:
         return
-    account = account_id(getattr(settings, f'{info.exchange}_KEY', None))
+    lookup = getattr(settings, '_managed_account_lookup', None)
+    account = lookup(info.exchange) if lookup else account_id(getattr(settings, f'{info.exchange}_KEY', None))
     if any(a != account or b in {info.base.upper(), info.quote.upper()} for a, b in rows):
         raise ManagedError('LEGACY_MANAGED_ASSET_CONFLICT')
 
@@ -169,20 +157,10 @@ class Worker:
         return True
 
     def legacy_guard(self, info):
-        if not getattr(info, 'is_crypto', False):
-            return
-        with self.manager.store.connect() as c:
-            rows = c.execute(
-                "SELECT r.account,r.base FROM managed_spot_routes r "
-                "JOIN managed_spot_positions p ON p.id=r.position "
-                "WHERE r.exchange=? AND p.state NOT IN ('CLOSED','REJECTED','DUST')",
-                (info.exchange,),
-            ).fetchall()
-        if not rows:
-            return
-        account = self.account_lookup(info.exchange)
-        if any(a != account or b in {info.base.upper(), info.quote.upper()} for a, b in rows):
-            raise ManagedError('LEGACY_MANAGED_ASSET_CONFLICT')
+        legacy_asset_guard_from_settings(info, SimpleNamespace(
+            SAFE_RETRY_DB_PATH=self.manager.store.path,
+            _managed_account_lookup=self.account_lookup,
+        ))
 
     def enqueue(self, info):
         if (
@@ -336,8 +314,8 @@ class Worker:
         if not proof:
             if intent and intent['stage'] == 'CLAIMED_PRE_SAFE':
                 # Crash happened between Managed claim and safe_orders creation; exchange call proven unsent.
-                self.core.requeue_proven_unsent(event)
-                self.report('SAFE_REQUEUE', event, 'proven_unsent_no_safe_row')
+                seq = self.core.requeue_proven_unsent(event)
+                self.report('UNSENT_CANCELLED' if seq is None else 'SAFE_REQUEUE', event, 'proven_unsent_no_safe_row')
                 return
             self.core.unknown(event)
             send_managed_alert(
@@ -386,8 +364,8 @@ class Worker:
                 and intent
                 and intent['stage'] == 'CLAIMED_PRE_SAFE'
             ):
-                self.core.requeue_proven_unsent(event, increment_retry_seq=True)
-                self.report('SAFE_REQUEUE', event, 'proven_unsent_pre_validation_crash')
+                seq = self.core.requeue_proven_unsent(event, increment_retry_seq=True)
+                self.report('UNSENT_CANCELLED' if seq is None else 'SAFE_REQUEUE', event, 'proven_unsent_pre_validation_crash')
                 return
             if proof['state'] in ('FAILED', 'EXPIRED') and not quantity(proof['filled']):
                 rej_state = 'EXPIRED' if proof['state'] == 'EXPIRED' else 'REJECTED'
@@ -441,7 +419,35 @@ class Worker:
                 sell_quote_total=detail['quote_total'],
                 sell_fees=detail['fees'],
             )
-        state = self.core.settle(
+        def record_fill(c, state, pos_state, remaining):
+            code = 'FILL_' + state
+            queue_managed_alert(
+                c,
+                dedup_key=f'{code}:{event}',
+                code=code,
+                event=event,
+                exchange=exchange,
+                base=base,
+                quote=quote,
+                strategy_id=strategy,
+                reason=reason,
+                side=info.side,
+                exit_type=meta['exit_type'],
+                lifecycle=meta['lifecycle'],
+                avg_price=detail['avg_price'],
+                filled_qty=filled,
+                quote_total=detail['quote_total'],
+                fees=detail['fees'],
+                remaining_qty=remaining,
+                realized_pnl=realized_pnl,
+                roi_pct=roi_pct,
+                cost_basis_complete=cb_complete,
+                pos_state=pos_state,
+                detail='filled=' + str(filled) + ' base_fee=' + str(fee),
+                timestamp=detail['fill_timestamp'] or self.clock(),
+            )
+
+        self.core.settle(
             event,
             order_id=oid,
             filled=filled,
@@ -453,40 +459,7 @@ class Worker:
             realized_pnl=realized_pnl,
             pnl_currency=quote.upper() if cb_complete else None,
             updated_at=self.clock(),
-        )
-        pos_row = None
-        if meta['position']:
-            with self.manager.store.connect() as c:
-                pos_row = c.execute(
-                    'SELECT state, remaining FROM managed_spot_positions WHERE id=?',
-                    (meta['position'],),
-                ).fetchone()
-        code = 'FILL_' + state
-        send_managed_alert(
-            self.manager.store,
-            self.notify,
-            dedup_key=f'{code}:{event}',
-            code=code,
-            event=event,
-            exchange=exchange,
-            base=base,
-            quote=quote,
-            strategy_id=strategy,
-            reason=reason,
-            side=info.side,
-            exit_type=meta['exit_type'],
-            lifecycle=meta['lifecycle'],
-            avg_price=detail['avg_price'],
-            filled_qty=filled,
-            quote_total=detail['quote_total'],
-            fees=detail['fees'],
-            remaining_qty=quantity(pos_row[1]) if pos_row else None,
-            realized_pnl=realized_pnl,
-            roi_pct=roi_pct,
-            cost_basis_complete=cb_complete,
-            pos_state=pos_row[0] if pos_row else None,
-            detail='filled=' + str(filled) + ' base_fee=' + str(fee),
-            timestamp=detail['fill_timestamp'] or self.clock(),
+            notification=record_fill,
         )
 
     def _submit(self, row):
@@ -657,6 +630,11 @@ class Worker:
                 except Exception:
                     self.report('QUEUE_REVIEW', row[0])
 
+        try:
+            deliver_managed_alerts(self.manager.store, self.notify)
+        except Exception:
+            logging.getLogger(__name__).warning('MANAGED_SPOT_NOTIFICATION_REVIEW')
+
     async def run(self):
         while not self.stop.is_set():
             try:
@@ -684,5 +662,5 @@ def route_request(info, worker):
             with INTAKE_GATE:
                 worker.legacy_guard(info)
         except ManagedError as exc:
-            return 409, {'result': 'error', 'code': str(exc)}
+            return (503 if str(exc) == 'MANAGED_LEDGER_UNAVAILABLE' else 409), {'result': 'error', 'code': str(exc)}
     return None

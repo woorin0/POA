@@ -60,9 +60,25 @@ Inspect and recover stuck/REVIEW positions locally without any admin HTTP server
 .venv/bin/python -m exchange.managed_spot_cli reconcile --execute
 .venv/bin/python -m exchange.managed_spot_cli cleanup-sell --position <POS_ID> --cleanup-id <ID> --execute
 .venv/bin/python -m exchange.managed_spot_cli track-dust --position <POS_ID> --execute
-.venv/bin/python -m exchange.managed_spot_cli handover --position <POS_ID> --to-strategy-id "DualLong|AUTO1|instance=new" --execute
+.venv/bin/python -m exchange.managed_spot_cli handover --position <POS_ID> --close-with-sell --cleanup-id <ID> --execute
 ```
 `inspect`, `balance-audit`, `plan`, and commands without `--execute` are strictly read-only.
+
+A recreated Dual Long V1.1.5 alert resets the simulated position. Close the old
+position with verified exchange evidence before activating the new strategy
+instance. Direct strategy-ID handover is blocked. Keep the old ledger so late
+webhooks and duplicates cannot be applied to the new lifecycle.
+
+Before running a CLI command with `--execute`, stop `poa.service` cleanly and
+restart it after the command completes. The CLI and Worker use the same
+Safe Retry process lock for the ledger. Cleanup rejects only proven-unsent
+queued events and keeps uncertain orders pending for reconciliation.
+
+Fill notifications enter the existing notification table in the same
+transaction as the verified fill. The Worker retries pending delivery up to
+five times with backoff and skips rows already marked sent. A crash after
+Discord accepts the message and before SQLite records delivery can duplicate
+the message.
 
 ## Single-Owner & Operational Constraints
 
