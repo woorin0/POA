@@ -11,13 +11,13 @@
       "path": "/root/poa-stage-input.json",
       "owner": "root:root",
       "permissions": "0600",
-      "content": "{\"install_mode\":\"NEW_SERVER_STAGE_ONLY\",\"repo_ref\":\"da1cd9fdd4ed10a40e03978efb04c3af61c593e8\",\"release_manifest_sha256\":\"4e427b8295258d9370fc72f9bd3f378824e63df0a4bad2d55c83ee9e8861c491\"}"
+      "content": "{\"install_mode\":\"NEW_SERVER_STAGE_ONLY\",\"repo_ref\":\"b1bb0917dcebff17f07e19c7401ede177e1cdb24\",\"release_manifest_sha256\":\"efd061c4e3f60272b6a1b7d1c6f3881efed904118e4c62ee3de2d9f30593e212\"}"
     },
     {
       "path": "/usr/local/lib/poa/verified_script_hashes.json",
       "owner": "root:root",
       "permissions": "0600",
-      "content": "{\"install_once.py\": \"5572d3cef61050bfeba684dcb573b4057f0714da85fbdb6b9bfe62761a471374\", \"prepare_ubuntu.py\": \"7d8f570f756cd41694001de12b271f4dc443fd21a45a06acc1b68c972bad605b\", \"ubuntu22_operational.py\": \"84c16921b98c9f53e262da603e6b4935b7e51535e4194eb2f4ec945c34896a56\", \"ubuntu22_release_handoff.py\": \"c25ca347d16598e998ec19ec87590b79173207de9ef753c2996aab2759c6524c\", \"validate_config.py\": \"9ecd177b5196c9c455d54f4a03e43f9ded7c663b6efff7710cca702d45736931\"}"
+      "content": "{\"install_once.py\": \"5572d3cef61050bfeba684dcb573b4057f0714da85fbdb6b9bfe62761a471374\", \"prepare_ubuntu.py\": \"7d8f570f756cd41694001de12b271f4dc443fd21a45a06acc1b68c972bad605b\", \"ubuntu22_operational.py\": \"385b76b16547e14c81da653d9667ab60368bcd22e6f3b4e48dc87242d5ed10b6\", \"ubuntu22_release_handoff.py\": \"3ef5008aabfc8d327816f9db731a61ea615ed58884460ed9b55e4eaa3cf66050\", \"validate_config.py\": \"9ecd177b5196c9c455d54f4a03e43f9ded7c663b6efff7710cca702d45736931\"}"
     },
     {
       "path": "/usr/local/lib/poa/bootstrap-ubuntu22.py",
