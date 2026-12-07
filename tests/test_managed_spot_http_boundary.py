@@ -63,7 +63,7 @@ def boundary(tmp_path,monkeypatch,dto):
 
 def payload(reason='HL_ENTRY',qty='.012',stage='ENTRY'):
     req=request(reason,qty,stage=stage)
-    fields=('exchange','base','quote','side','type','amount','strategy_id','position_lifecycle_id','signal_id','order_name')
+    fields=('exchange','base','quote','side','type','amount','strategy_id','position_lifecycle_id','signal_id','order_name','signal_sent_at')
     return dict(password='synthetic-test-only',**{name:getattr(req,name) for name in fields})
 
 

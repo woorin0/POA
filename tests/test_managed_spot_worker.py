@@ -56,12 +56,16 @@ class Manager:
             client.orders[row['order_id']]['status']='closed'; row['state']='FILLED'; self.save(row)
 
 
+from datetime import datetime, timezone
+
+
 def info(**kwargs): return NS(**dict({'is_spot':True,'is_crypto':True,'is_futures':False,'is_entry':False,'is_close':False,'unified_symbol':kwargs['base']+'/'+kwargs['quote']},**kwargs))
 
 
-def request(reason='HL_ENTRY',qty='.012',cycle='1',strategy='DualLong|AUTO1|A',exchange='BINANCE',stage='ENTRY'):
+def request(reason='HL_ENTRY',qty='.012',cycle='1',strategy='DualLong|AUTO1|A',exchange='BINANCE',stage='ENTRY',signal_sent_at=None):
     life=strategy+'|HL|123|'+cycle
-    return info(exchange=exchange,base='BTC',quote='KRW' if exchange=='UPBIT' else 'USDT',side='buy' if reason=='HL_ENTRY' else 'sell',type='market',amount=qty,strategy_id=strategy,position_lifecycle_id=life,signal_id=life+'|'+('SL|FULL' if reason=='HL_SL' else reason+'|'+stage),order_name=reason+'|'+life+'|'+stage)
+    sent_at = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') if signal_sent_at is None else signal_sent_at
+    return info(exchange=exchange,base='BTC',quote='KRW' if exchange=='UPBIT' else 'USDT',side='buy' if reason=='HL_ENTRY' else 'sell',type='market',amount=qty,strategy_id=strategy,position_lifecycle_id=life,signal_id=life+'|'+('SL|FULL' if reason=='HL_SL' else reason+'|'+stage),order_name=reason+'|'+life+'|'+stage,signal_sent_at=sent_at)
 
 
 @pytest.fixture

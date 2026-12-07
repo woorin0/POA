@@ -201,10 +201,23 @@ def _legacy_binary_for_fresh():
     return True
 
 
-def _make_env(values: dict, email: str, password: str):
+def _make_env(
+    values: dict,
+    email: str,
+    password: str,
+    *,
+    managed_spot: bool = False,
+    managed_upbit: bool = False,
+    managed_bitget: bool = False,
+):
     read_config, binding = legacy.upbit_read_configuration(values, values["credentials"])
     if binding is not None:
         raise SetupBlocked("CUSTOM_UPBIT_BINDING_REQUIRES_SEPARATE_CONFIGURATION")
+    ms_cfg = values.get("managed_spot")
+    if ms_cfg is not None and not isinstance(ms_cfg, dict):
+        raise SetupBlocked("MANAGED_SPOT_CONFIG_INVALID")
+    ms_cfg = ms_cfg or {}
+    ms_enabled = bool(managed_spot or ms_cfg.get("enabled", False))
     env = {
         **{k: values["credentials"].get(k, "") for k in legacy.ENV_KEYS},
         "DB_ID": email, "DB_PASSWORD": password, "PORT": 8000,
@@ -215,13 +228,41 @@ def _make_env(values: dict, email: str, password: str):
         "SAFE_RETRY_ENABLED": False,
         "ORDER_RECONCILIATION_ENABLED": False,
     }
+    if ms_enabled:
+        upbit_opt = bool(managed_upbit or ms_cfg.get("upbit", False))
+        bitget_opt = bool(managed_bitget or ms_cfg.get("bitget", False))
+        ttl = float(ms_cfg.get("signal_ttl_seconds", 120.0))
+        skew = float(ms_cfg.get("future_skew_seconds", 30.0))
+        allow_missing = bool(ms_cfg.get("allow_missing_signal_sent_at", False))
+        if ttl <= 0 or skew < 0:
+            raise SetupBlocked("MANAGED_SPOT_CONFIG_INVALID")
+        env.update({
+            "MANAGED_SPOT_ENABLED": True,
+            "SAFE_RETRY_ENABLED": True,
+            "ORDER_RECONCILIATION_ENABLED": True,
+            "DUPLICATE_SIGNAL_PROTECTION": True,
+            "PERSIST_ORDER_STATE": True,
+            "RETRY_DISCORD_ALERTS": True,
+            "SAFE_RETRY_DB_PATH": str(APP / "safe_orders.sqlite3"),
+            "UPBIT_SAFE_RETRY_ENABLED": upbit_opt,
+            "MANAGED_SPOT_BITGET_ENABLED": bitget_opt,
+            "MANAGED_SPOT_SIGNAL_TTL_SECONDS": ttl,
+            "MANAGED_SPOT_SIGNAL_FUTURE_SKEW_SECONDS": skew,
+            "MANAGED_SPOT_ALLOW_MISSING_SIGNAL_SENT_AT": allow_missing,
+        })
     text = "".join(key + "=" + json.dumps(val, ensure_ascii=False) + "\n"
                    for key, val in env.items())
     legacy.write_private(APP / ".env", text)
     return True
 
 
-def fresh(config_path: Path):
+def fresh(
+    config_path: Path,
+    *,
+    managed_spot: bool = False,
+    managed_upbit: bool = False,
+    managed_bitget: bool = False,
+):
     _stage_ready()
     if (APP / ".env").exists() or (APP / "LOCAL_READY").exists():
         raise SetupBlocked("EXISTING_CONFIG_OR_SERVICE_PRESERVED")
@@ -232,7 +273,10 @@ def fresh(config_path: Path):
     email = data.get("db_admin_email", "poa-admin@example.com")
     admin_password = secrets.token_urlsafe(32)
     _legacy_binary_for_fresh()
-    _make_env(data, email, admin_password)
+    _make_env(
+        data, email, admin_password,
+        managed_spot=managed_spot, managed_upbit=managed_upbit, managed_bitget=managed_bitget,
+    )
     return _start_services(fresh=True, admin_email=email, admin_password=admin_password)
 
 
@@ -390,6 +434,9 @@ def main(argv=None):
     sub = cli.add_subparsers(dest="action", required=True)
     first = sub.add_parser("fresh", help="new DB from locally held config (0600)")
     first.add_argument("--config", type=Path, required=True)
+    first.add_argument("--managed-spot", action="store_true", help="enable Managed Spot + Safe Retry defaults in .env")
+    first.add_argument("--managed-spot-upbit", action="store_true", help="also enable UPBIT_SAFE_RETRY_ENABLED")
+    first.add_argument("--managed-spot-bitget", action="store_true", help="also enable MANAGED_SPOT_BITGET_ENABLED")
     recovered = sub.add_parser("restore", help="copy existing OFFLINE backup; do NOT start")
     recovered.add_argument("--backup", type=Path, required=True)
     sub.add_parser("activate-restored", help="start restored DB and local POA only")
@@ -399,7 +446,12 @@ def main(argv=None):
     opts = cli.parse_args(argv)
     try:
         if opts.action == "fresh":
-            result = fresh(opts.config)
+            result = fresh(
+                opts.config,
+                managed_spot=opts.managed_spot,
+                managed_upbit=opts.managed_spot_upbit,
+                managed_bitget=opts.managed_spot_bitget,
+            )
         elif opts.action == "restore":
             result = restore(opts.backup)
         elif opts.action == "activate-restored":

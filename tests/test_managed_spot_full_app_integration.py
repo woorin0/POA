@@ -377,10 +377,13 @@ def spot_minimal_payload(
     strategy="DualLong|AUTO1|FULLAPP",
     stage="ENTRY",
     password=PASSWORD,
+    signal_sent_at=None,
 ):
+    from datetime import datetime, timezone
     life = f"{strategy}|HL|1700000000|{cycle}"
     sig_stage = "SL|FULL" if reason in ("HL_SL", "HL_SL_GUARD", "LL_SL", "LL_SL_GUARD") else f"{reason}|{stage}"
-    return {
+    sent_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if signal_sent_at is None else signal_sent_at
+    payload = {
         "password": password,
         "exchange": exchange,
         "base": base,
@@ -393,6 +396,9 @@ def spot_minimal_payload(
         "signal_id": f"{life}|{sig_stage}",
         "order_name": f"{reason}|{life}|{stage}",
     }
+    if sent_at is not None:
+        payload["signal_sent_at"] = sent_at
+    return payload
 
 
 def wait_until(pred, timeout=6.0):
@@ -606,14 +612,17 @@ def test_full_app_base_sell_fee_truncation_and_min_notional(full_app):
 
 
 def test_full_app_duplicate_signal_and_restart_dedup(full_app):
+    from exchange.managed_spot_worker import GATE
+
     app_mod = full_app.main
     broker = full_app.brokers["BINANCE"]
     p = spot_minimal_payload(cycle="dup1")
 
     with TestClient(app_mod.app) as client:
-        r1 = client.post("/order", json=p)
-        assert r1.status_code == 202
-        assert client.post("/", json=p).json() == r1.json()
+        with GATE:
+            r1 = client.post("/order", json=p)
+            assert r1.status_code == 202
+            assert client.post("/", json=p).json() == r1.json()
         wait_until(lambda: client.post("/order", json=p).status_code == 200)
         assert client.post("/order", json=spot_minimal_payload(cycle="dup1", amount="0.015")).status_code == 409
 
@@ -933,21 +942,25 @@ def get_hi(port):
 
     phase1 = common_bootstrap + f"""
 import main
+from datetime import datetime, timezone
 client_obj = ChildClient(block_sell=True)
 bot = Binance.__new__(Binance); bot.client = client_obj; bot.position_mode = "one-way"
 main.get_bot = lambda *a: bot
 
+now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 entry = {{
     "password": {repr(PASSWORD)},
     "exchange": "BINANCE", "base": "BTC", "quote": "USDT", "side": "buy", "type": "market", "amount": "0.012",
     "strategy_id": "DualLong|AUTO1|PROC", "position_lifecycle_id": "DualLong|AUTO1|PROC|HL|1|1",
     "signal_id": "DualLong|AUTO1|PROC|HL|1|1|HL_ENTRY|ENTRY", "order_name": "HL_ENTRY|DualLong|AUTO1|PROC|HL|1|1|ENTRY",
+    "signal_sent_at": now_iso,
 }}
 sl = {{
     "password": {repr(PASSWORD)},
     "exchange": "BINANCE", "base": "BTC", "quote": "USDT", "side": "sell", "type": "market", "amount": "0.012",
     "strategy_id": "DualLong|AUTO1|PROC", "position_lifecycle_id": "DualLong|AUTO1|PROC|HL|1|1",
     "signal_id": "DualLong|AUTO1|PROC|HL|1|1|SL|FULL", "order_name": "HL_SL|DualLong|AUTO1|PROC|HL|1|1|STEP1",
+    "signal_sent_at": now_iso,
 }}
 
 port = free_port()
@@ -983,15 +996,18 @@ assert client_obj.calls == [("buy", Decimal("0.012"))]
 
     phase2 = common_bootstrap + f"""
 import main
+from datetime import datetime, timezone
 client_obj = ChildClient(block_sell=False, oid_prefix="p2")
 bot = Binance.__new__(Binance); bot.client = client_obj; bot.position_mode = "one-way"
 main.get_bot = lambda *a: bot
 
+now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 entry = {{
     "password": {repr(PASSWORD)},
     "exchange": "BINANCE", "base": "BTC", "quote": "USDT", "side": "buy", "type": "market", "amount": "0.012",
     "strategy_id": "DualLong|AUTO1|PROC", "position_lifecycle_id": "DualLong|AUTO1|PROC|HL|1|1",
     "signal_id": "DualLong|AUTO1|PROC|HL|1|1|HL_ENTRY|ENTRY", "order_name": "HL_ENTRY|DualLong|AUTO1|PROC|HL|1|1|ENTRY",
+    "signal_sent_at": now_iso,
 }}
 
 port = free_port()

@@ -164,7 +164,7 @@ def inspect_source(root: Path) -> dict:
         if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
             raise PreserveBlocked("CHECKOUT_HEAD_INVALID")
         entries = json.loads((root / "release_manifest_sha256.json").read_text(encoding="utf-8"))
-        if not isinstance(entries, list) or len(entries) != 74:
+        if not isinstance(entries, list) or len(entries) != 77:
             raise PreserveBlocked("MANIFEST_COUNT_INVALID")
         for entry in entries:
             target = (root / entry["Path"]).resolve()
@@ -181,7 +181,8 @@ def inspect_source(root: Path) -> dict:
     return {
         "schema": "poa-ubuntu22-pinned-source-v1",
         "release_sha": sha,
-        "manifest_74": PASS,
+        "manifest_77": PASS,
+        "manifest_entries": len(entries),
         "python3_10_original_pins": PASS,
         "operational_ready": BLOCKED,
         "trading_enabled": False,

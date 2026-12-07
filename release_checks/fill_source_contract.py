@@ -101,7 +101,7 @@ def structure(path,raw):
 
 MANAGED_BASE='c5566c4cc2a4ce716f1f0d66260bd60e4f95546f'
 MANAGED_PATHS=('main.py','exchange/model/schemas.py')
-MANAGED_NEW=('exchange/managed_spot.py','exchange/managed_spot_worker.py')
+MANAGED_NEW=('exchange/managed_spot.py','exchange/managed_spot_worker.py','exchange/managed_spot_venues.py','exchange/managed_spot_alerts.py','exchange/managed_spot_cli.py')
 MANAGED_PINFILE=Path(__file__).with_name('managed_spot_source_pins.json')
 
 def managed_blob(path):return subprocess.check_output(['git','show',MANAGED_BASE+':'+path],cwd=ROOT)
@@ -110,13 +110,23 @@ def managed_structure(path,raw):
     old=ast.parse(managed_blob(path));new=ast.parse(raw)
     if path=='exchange/model/schemas.py':
         cls=next(n for n in new.body if getattr(n,'name',None)=='Settings')
-        flag=next(n for n in cls.body if isinstance(n,ast.AnnAssign) and getattr(n.target,'id',None)=='MANAGED_SPOT_ENABLED')
-        assert dump(flag.annotation)==dump(ast.Name(id='bool',ctx=ast.Load())) and isinstance(flag.value,ast.Constant) and flag.value.value is False
-        cls.body.remove(flag)
+        expected_settings={
+            'MANAGED_SPOT_ENABLED': ('bool', False),
+            'MANAGED_SPOT_BITGET_ENABLED': ('bool', False),
+            'MANAGED_SPOT_SIGNAL_TTL_SECONDS': ('float', 120.0),
+            'MANAGED_SPOT_SIGNAL_FUTURE_SKEW_SECONDS': ('float', 30.0),
+            'MANAGED_SPOT_ALLOW_MISSING_SIGNAL_SENT_AT': ('bool', False),
+            'MANAGED_SPOT_QUOTE_FEE_BUFFER_PCT': ('float', 0.002),
+        }
+        for name,(typ,val) in expected_settings.items():
+            flag=next(n for n in cls.body if isinstance(n,ast.AnnAssign) and getattr(n.target,'id',None)==name)
+            assert dump(flag.annotation)==dump(ast.Name(id=typ,ctx=ast.Load())) and isinstance(flag.value,ast.Constant) and (flag.value.value is val if isinstance(val,bool) else flag.value.value==val)
+            cls.body.remove(flag)
         req=next(n for n in new.body if getattr(n,'name',None)=='OrderRequest')
-        field=next(n for n in req.body if isinstance(n,ast.AnnAssign) and getattr(n.target,'id',None)=='position_lifecycle_id')
-        assert isinstance(field.value,ast.Constant) and field.value.value is None
-        req.body.remove(field)
+        for fname in ('position_lifecycle_id','signal_sent_at'):
+            field=next(n for n in req.body if isinstance(n,ast.AnnAssign) and getattr(n.target,'id',None)==fname)
+            assert isinstance(field.value,ast.Constant) and field.value.value is None
+            req.body.remove(field)
     elif path=='main.py':
         st=next(n for n in new.body if isinstance(n,ast.AsyncFunctionDef) and n.name=='startup')
         assert isinstance(st.body[0],ast.If) and 'MANAGED_SPOT_ENABLED' in ast.unparse(st.body[0].test)
@@ -133,8 +143,8 @@ def managed_structure(path,raw):
         legacy_fn=od.body[0]
         assert isinstance(legacy_fn,ast.FunctionDef) and legacy_fn.name=='_legacy_order' and not legacy_fn.args.args
         rest='\n'.join(ast.unparse(stmt) for stmt in od.body[1:])
-        assert 'from exchange.managed_spot_worker import GATE, managed, route_request' in rest
-        assert 'MANAGED_SPOT_NOT_READY' in rest and 'guarded_legacy' in rest
+        assert 'from exchange.managed_spot_worker import' in rest and 'route_request' in rest and 'GATE' in rest
+        assert 'MANAGED_SPOT_NOT_READY' in rest and 'guarded_legacy' in rest and 'legacy_asset_guard_from_settings' in rest
         assert len(od.body)==9
         od.body=copy.deepcopy(legacy_fn.body)
     else:

@@ -77,10 +77,18 @@ async def startup():
         app.state.safe_reconciliation = asyncio.create_task(reconciliation_loop(settings))
         if getattr(settings, "MANAGED_SPOT_ENABLED", False):
             from exchange.managed_spot_worker import Worker, account_id
-            from exchange.safe_retry import Adapter
-            worker = Worker(get_manager(settings), get_bot, OrderRequest, Adapter,
-                            lambda venue: account_id(getattr(settings, venue + "_KEY", None)),
-                            log_message, upbit=getattr(settings, "UPBIT_SAFE_RETRY_ENABLED", False))
+            from exchange.managed_spot_venues import ManagedSafeAdapter
+            worker = Worker(
+                get_manager(settings), get_bot, OrderRequest, ManagedSafeAdapter,
+                lambda venue: account_id(getattr(settings, venue + "_KEY", None)),
+                log_message,
+                upbit=getattr(settings, "UPBIT_SAFE_RETRY_ENABLED", False),
+                bitget=getattr(settings, "MANAGED_SPOT_BITGET_ENABLED", False),
+                signal_ttl=getattr(settings, "MANAGED_SPOT_SIGNAL_TTL_SECONDS", 120.0),
+                future_skew=getattr(settings, "MANAGED_SPOT_SIGNAL_FUTURE_SKEW_SECONDS", 30.0),
+                allow_missing_signal_sent_at=getattr(settings, "MANAGED_SPOT_ALLOW_MISSING_SIGNAL_SENT_AT", False),
+                quote_fee_buffer_pct=getattr(settings, "MANAGED_SPOT_QUOTE_FEE_BUFFER_PCT", 0.002),
+            )
             app.state.managed_worker = worker
             app.state.managed_task = asyncio.create_task(worker.run())
     # Order startup and notification readiness are independent. Never report
@@ -417,7 +425,10 @@ async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
             pass
 
     import asyncio
-    from exchange.managed_spot_worker import GATE, managed, route_request
+    from exchange.managed_spot_worker import (
+        GATE, ManagedError, has_active_managed_positions,
+        legacy_asset_guard_from_settings, managed, route_request,
+    )
     worker = getattr(app.state, "managed_worker", None) if getattr(settings, "MANAGED_SPOT_ENABLED", False) else None
     if getattr(settings, "MANAGED_SPOT_ENABLED", False) and worker is None and order_info.is_crypto:
         return ORJSONResponse({"result": "error", "code": "MANAGED_SPOT_NOT_READY"}, status_code=503)
@@ -425,6 +436,15 @@ async def order(order_info: MarketOrder, background_tasks: BackgroundTasks):
         code, body = await asyncio.to_thread(route_request, order_info, worker)
         return ORJSONResponse(body, status_code=code)
     if worker is None:
+        if order_info.is_crypto and has_active_managed_positions(settings):
+            def disabled_guarded_legacy():
+                with GATE:
+                    try:
+                        legacy_asset_guard_from_settings(order_info, settings)
+                    except ManagedError as exc:
+                        return ORJSONResponse({"result": "error", "code": str(exc)}, status_code=409)
+                    return _legacy_order()
+            return await asyncio.to_thread(disabled_guarded_legacy)
         return _legacy_order()
 
     def guarded_legacy():

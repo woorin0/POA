@@ -287,11 +287,62 @@ def test_restore_blocks_existing_install_wal_and_corrupt_sqlite(tmp_path: Path, 
         op.restore(backup)
 
 
-def test_release_handoff_inspect_source_74_manifest():
+def test_release_handoff_inspect_source_77_manifest():
     res = handoff.inspect_source(ROOT)
-    assert res["manifest_74"] == handoff.PASS
+    assert res["manifest_77"] == handoff.PASS
+    assert res["manifest_entries"] == 77
     assert res["python3_10_original_pins"] == handoff.PASS
     assert len(res["release_sha"]) == 40
+
+
+def test_fresh_env_managed_spot_explicit_opt_in(tmp_path: Path, monkeypatch):
+    app = tmp_path / "app"
+    db = tmp_path / "db"
+    app.mkdir(mode=0o700)
+    db.mkdir(mode=0o700)
+    cfg = tmp_path / "poa-config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "domain": "example.org",
+                "db_admin_email": "admin@example.org",
+                "credentials": {
+                    "PASSWORD": "fake-tv-password",
+                    "DISCORD_WEBHOOK_URL": "https://discord.com/api/webhooks/1/test",
+                    "BITGET_KEY": "fake-bitget-key",
+                    "BITGET_SECRET": "fake-bitget-secret",
+                    "BITGET_PASSPHRASE": "fake-bitget-pass",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg.chmod(0o600)
+    monkeypatch.setattr(op, "APP", app)
+    monkeypatch.setattr(op, "DB", db)
+    monkeypatch.setattr(op, "_stage_ready", lambda: {"status": "STAGED_NOT_LIVE"})
+    monkeypatch.setattr(op, "_legacy_binary_for_fresh", lambda: True)
+    monkeypatch.setattr(
+        op,
+        "_start_services",
+        lambda *, fresh, admin_email="", admin_password="", resume=False: {
+            "state": "LOCAL_RUNNING_NO_PUBLIC_WEBHOOK",
+            "fresh": fresh,
+        },
+    )
+
+    op.fresh(cfg, managed_spot=True, managed_upbit=True, managed_bitget=True)
+    env_text = (app / ".env").read_text(encoding="utf-8")
+    assert "MANAGED_SPOT_ENABLED=true\n" in env_text
+    assert "SAFE_RETRY_ENABLED=true\n" in env_text
+    assert "ORDER_RECONCILIATION_ENABLED=true\n" in env_text
+    assert "DUPLICATE_SIGNAL_PROTECTION=true\n" in env_text
+    assert "PERSIST_ORDER_STATE=true\n" in env_text
+    assert "UPBIT_SAFE_RETRY_ENABLED=true\n" in env_text
+    assert "MANAGED_SPOT_BITGET_ENABLED=true\n" in env_text
+    assert "MANAGED_SPOT_SIGNAL_TTL_SECONDS=120.0\n" in env_text
+    assert "MANAGED_SPOT_SIGNAL_FUTURE_SKEW_SECONDS=30.0\n" in env_text
+    assert "MANAGED_SPOT_ALLOW_MISSING_SIGNAL_SENT_AT=false\n" in env_text
 
 
 def test_py312_requirements_overlay_exact_single_pin_and_guards(tmp_path: Path):

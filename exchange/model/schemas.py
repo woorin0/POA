@@ -87,6 +87,11 @@ crypto_futures_code = ("PERP", ".P")
 
 class Settings(BaseSettings):
     MANAGED_SPOT_ENABLED: bool = False
+    MANAGED_SPOT_BITGET_ENABLED: bool = False
+    MANAGED_SPOT_SIGNAL_TTL_SECONDS: float = 120.0
+    MANAGED_SPOT_SIGNAL_FUTURE_SKEW_SECONDS: float = 30.0
+    MANAGED_SPOT_ALLOW_MISSING_SIGNAL_SENT_AT: bool = False
+    MANAGED_SPOT_QUOTE_FEE_BUFFER_PCT: float = 0.002
     SAFE_RETRY_ENABLED: bool = False
     ORDER_RECONCILIATION_ENABLED: bool = False
     DUPLICATE_SIGNAL_PROTECTION: bool = False
@@ -258,6 +263,7 @@ class OrderRequest(BaseModel):
     signal_time: float | None = None
     strategy_id: str | None = None
     position_lifecycle_id: str | None = None
+    signal_sent_at: str | None = None
     exchange: EXCHANGE_LITERAL
     base: str
     quote: QUOTE_LITERAL
